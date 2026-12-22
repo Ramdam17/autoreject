@@ -27,6 +27,7 @@ Changelog
 - The ``n_jobs`` parameter of :class:`autoreject.AutoReject` and :func:`autoreject.compute_thresholds` is now also used to compute the MEG interpolation data, by `Eric Larson`_ in :github:`#369`
 - The Bayesian optimization of the thresholds now uses a small NumPy implementation of the Gaussian process regression instead of :class:`sklearn.gaussian_process.GaussianProcessRegressor`, whose input validation dominated the computation time. This makes :class:`autoreject.AutoReject` about 20 to 30% faster, with unchanged results, by `Eric Larson`_ in :github:`#369`
 - :class:`autoreject.AutoReject` and :func:`autoreject.compute_thresholds` are faster (about 30% for MEG and 45% for EEG data), with results unchanged up to floating point precision: the cross-validated loss of all candidate thresholds of a channel is computed at once from cumulative sums, and MNE-Python no longer checks the measurement info again for every set of channels to interpolate, by `Eric Larson`_ in :github:`#369`
+- :class:`autoreject.AutoReject` accepts ``cv='exact'`` and ``thresh_method='exact'``, and :func:`autoreject.compute_thresholds` accepts ``method='exact'``, to score the parameters by their average over all possible cross-validation splits, computed exactly. The result does not depend on ``random_state`` nor on the order of the epochs. The defaults are unchanged, see :ref:`exact_cv`
 
 Bug
 ~~~

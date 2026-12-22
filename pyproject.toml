@@ -43,7 +43,9 @@ dependencies = [
 [project.optional-dependencies]
 # Variants with dependencies that will get installed on top of those listed unter
 # project.dependencies
+exact = ["numba >= 0.60"]
 test = [
+    "numba >= 0.60",
     "mne_qt_browser",
     "PyQt6",
     "pytest",

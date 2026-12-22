@@ -60,6 +60,52 @@ Intuition on how the - *autoreject global* - algorithm works
 - the candidate threshold :math:`\tau_i` with the lowest error is the best
   rejection threshold for a global rejection
 
+.. _exact_cv:
+
+Exact cross-validation
+----------------------
+
+By default, :class:`autoreject.AutoReject` compares the candidate parameters on a
+few train/test splits. The splits used for the thresholds are drawn at random, and
+the ones used for ``n_interpolate`` and ``consensus`` follow the order of the
+epochs. The result therefore depends on ``random_state`` and on that order.
+
+With ``thresh_method='exact'`` and ``cv='exact'``, each candidate is instead
+scored by its average over *all* the possible splits::
+
+    >>> ar = AutoReject(thresh_method='exact', cv='exact')  # doctest: +SKIP
+
+There are far too many splits to go through, but their average has a closed form.
+For one channel and one time point, sort the epochs by value. The median of the
+test set is one of them, with a known probability, and once it is chosen the
+other test epochs are drawn independently below and above it. The mean and the
+variance of the average of the kept train epochs then follow from the ones of the
+kept epochs below and above the median. Nothing is drawn, so ``random_state`` is
+not used, and the order of the epochs only changes rounding errors.
+
+What differs from the default:
+
+- The score of a split is the mean squared error, not its square root, for which
+  no such closed form is known. The two can select different parameters.
+- The test set contains about a fifth of the epochs, rounded to an odd number.
+  When computing the thresholds, the original epochs and their interpolated copies
+  are not stratified.
+- All the peak-to-peak values are candidate thresholds. There is no Bayesian
+  optimization.
+- Splits without any kept train epoch are left out.
+
+What to be aware of:
+
+- It removes the variability due to the splits, not the one due to the data: with
+  an epoch more or less, the selected parameters can still change.
+- The computation time grows with the fourth power of the number of epochs. Use
+  ``n_jobs`` for long recordings.
+- With 10 to 30 epochs of which 30% or more are bad, it left slightly more bad
+  segments undetected in simulations than an average over 10,000 random splits.
+- It was evaluated on EEG data only, not on MEG or on several channel types.
+
+It needs ``numba``.
+
 References
 ----------
 .. [1] Mainak Jas, Denis Engemann, Yousra Bekhti, Federico Raimondo, and

@@ -35,3 +35,7 @@ tags
 junit-results.xml
 /examples/ds117/
 .hypothesis
+
+# numba cache
+*.nbi
+*.nbc
