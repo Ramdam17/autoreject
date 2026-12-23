@@ -13,6 +13,7 @@ import numpy as np
 import mne
 from mne import pick_types, pick_info, channel_type
 from mne._fiff.pick import _picks_to_idx
+from mne._fiff.proj import make_projector
 from mne.channels.interpolation import _do_interp_dots
 from mne.forward._field_interpolation import _setup_dots
 
@@ -257,6 +258,13 @@ def _interp_matrices(info, picks, dots, bad_sets, mode, desc, verbose,
         for bads in _pbar(bad_sets, desc=desc, verbose=verbose, **kwargs):
             yield _eeg_interp_matrix(inverse, [idx[ch] for ch in bads])
         return
+    system = _meg_field_system(info, picks, dots, mode)
+    if system is not None and all(len(set(bads)) < len(picks)
+                                  for bads in bad_sets):
+        idx = {info['ch_names'][pick]: ii for ii, pick in enumerate(picks)}
+        for bads in _pbar(bad_sets, desc=desc, verbose=verbose, **kwargs):
+            yield _meg_interp_matrix(system, [idx[ch] for ch in bads])
+        return
     eye = np.eye(len(picks))
     evoked = mne.EvokedArray(eye.copy(), pick_info(info, picks),
                              verbose=False)
@@ -290,10 +298,10 @@ def _eeg_spline_inverse(info, picks, dots=None, alpha=1e-5):
     not distinct EEG channels with a valid position, or if the interpolation
     data in ``dots`` (MNE-Python 1.14+) is for other positions.
     """
-    from mne.channels.interpolation import _calc_g
     if (len(set(picks)) < len(picks) or
             any(channel_type(info, pick) != 'eeg' for pick in picks)):
         return None
+    from mne.channels.interpolation import _calc_g
     # the origin is zero, as in _INTERP_ORIGINS
     pos = np.array([info['chs'][pick]['loc'][:3] for pick in picks])
     norm = np.linalg.norm(pos, axis=1, keepdims=True)
@@ -329,6 +337,74 @@ def _eeg_interp_matrix(inverse, bads):
     if len(goods) > 0:
         weights[:, goods] = -np.linalg.solve(
             inverse[np.ix_(bads, bads)], inverse[np.ix_(bads, goods)])
+    return weights
+
+
+def _meg_field_system(info, picks, dots=None, mode='fast'):
+    """Get what the field mapping of all sets of bads has in common.
+
+    These are the dot products of all the picks, the standard deviations of
+    their noise, their names and the projections.
+
+    Returns None, to leave the picks to MNE-Python and its checks, if they are
+    not distinct MEG channels, or if the interpolation data in ``dots``
+    (MNE-Python 1.14+) is for other channels or positions.
+    """
+    if (len(picks) == 0 or len(set(picks)) < len(picks) or
+            any(channel_type(info, pick) not in ('mag', 'grad')
+                for pick in picks)):
+        return None
+    if _has_interp_data():
+        from mne.channels.interpolation import _get_interp_sel
+        data = _get_interp_data(info, picks, dots, mode=mode)['meg']
+        try:
+            sel = _get_interp_sel(data, info, picks)
+        except ValueError:
+            return None
+        self_dots = data['dots'][np.ix_(sel, sel)]
+    else:
+        if dots is None or isinstance(dots, dict):
+            dots = _precompute_interp(info, picks, mode=mode)
+        pos = np.searchsorted(_meg_dots_picks(info), picks)
+        self_dots = dots[0][np.ix_(pos, pos)]
+    with mne.utils.use_log_level('error'):
+        picked_info = pick_info(info, picks)
+        picked_info['bads'] = []  # else they would have no noise
+        noise = _setup_dots(mode, picked_info, None, 'meg')[1]
+    return dict(dots=self_dots, std=np.sqrt(noise['data'].ravel()),
+                ch_names=picked_info['ch_names'], projs=info['projs'])
+
+
+def _meg_interp_matrix(system, bads):
+    """Get the matrix that interpolates the bads from all the other channels.
+
+    This is the minimum-norm field mapping of MNE-Python's
+    ``_compute_mapping_matrix``, with the same truncation. It is computed from
+    the rows of the bads, so that the pseudoinverse is never formed.
+    """
+    miss = 1e-4  # Smoothing criterion for MEG
+    n = len(system['ch_names'])
+    goods = np.setdiff1d(np.arange(n), bads)
+    std = system['std'][goods]
+    good_dots = system['dots'][np.ix_(goods, goods)]
+    bad_dots = system['dots'][np.ix_(bads, goods)]
+    if len(system['projs']) > 0:
+        # the projector of the goods is I - U @ U.T
+        with mne.utils.use_log_level('error'):
+            U = make_projector(
+                system['projs'], [system['ch_names'][g] for g in goods])[2]
+        if np.size(U) > 0:
+            good_dots = good_dots - U @ (U.T @ good_dots)
+            good_dots = good_dots - (good_dots @ U) @ U.T
+            bad_dots = bad_dots - (bad_dots @ U) @ U.T
+    eigval, eigvec = np.linalg.eigh(good_dots / std / std[:, np.newaxis])
+    # the singular values, in decreasing order
+    order = np.argsort(np.abs(eigval))[::-1]
+    explained = np.cumsum(np.abs(eigval[order]))
+    n_keep = np.where(explained / explained[-1] >= 1. - miss)[0][0] + 1
+    eigval, eigvec = eigval[order[:n_keep]], eigvec[:, order[:n_keep]]
+    weights = np.zeros((len(bads), n))
+    weights[:, goods] = (bad_dots / std @ eigvec / eigval) @ eigvec.T / std
     return weights
 
 

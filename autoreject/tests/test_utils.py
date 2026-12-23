@@ -15,7 +15,8 @@ from autoreject.autoreject import _interpolate_bad_epochs
 from autoreject.utils import clean_by_interp, interpolate_bads
 from autoreject.utils import (_clean_by_interp, _eeg_spline_inverse,
                               _handle_picks, _interp_matrices,
-                              _interpolate_bads_eeg, _precompute_interp)
+                              _interpolate_bads_eeg, _meg_field_system,
+                              _precompute_interp)
 
 data_path = testing.data_path(download=False)
 raw_fname = data_path / 'MEG' / 'sample' / 'sample_audvis_trunc_raw.fif'
@@ -299,3 +300,83 @@ def test_interp_data_of_other_positions():
     with pytest.raises(ValueError, match='positions do not match'):
         list(_interp_matrices(info, picks, dots, [['Fp1']], mode='accurate',
                               desc='', verbose=False))
+
+
+def _meg_info(fname):
+    if fname.suffix == '.ds':
+        return io.read_raw_ctf(fname, verbose='error').info
+    return io.read_info(fname, verbose='error')
+
+
+@testing.requires_testing_data
+@pytest.mark.parametrize('meg', ('grad', 'mag', True))
+@pytest.mark.parametrize('fname, n_projs', [
+    (raw_fname, 4),  # has channels in info['bads']
+    (data_path / 'SSS' / 'test_move_anon_raw.fif', 12),
+    (data_path / 'CTF' / 'testdata_ctf.ds', 0),
+])
+def test_meg_matrices_from_one_system(fname, n_projs, meg, monkeypatch):
+    """Test the MEG matrices against one field mapping per set of bads."""
+    info = _meg_info(fname)
+    assert len(info['projs']) == n_projs
+    picks = mne.pick_types(info, meg=meg, ref_meg=False, exclude=[])
+    if len(picks) == 0:
+        pytest.skip('no such channels')
+    if fname == raw_fname and meg == 'grad':
+        assert {info['ch_names'][pick] for pick in picks} & set(info['bads'])
+    rng = np.random.default_rng(0)
+    # not all channels are picked, and the picks are not sorted
+    picks = rng.permutation(picks)[:-4]
+    names = [info['ch_names'][pick] for pick in picks]
+    bad_sets = [list(rng.choice(names, size, replace=False))
+                for size in (1, 1, 2, 7, 32)]
+    dots = _precompute_interp(info, picks)
+    kwargs = dict(mode='fast', desc='', verbose=False)
+    orig_bads = list(info['bads'])
+    assert _meg_field_system(info, picks, dots) is not None
+    got = list(_interp_matrices(info, picks, dots, bad_sets, **kwargs))
+    # the dots are computed if there are none
+    computed = list(_interp_matrices(info, picks, None, bad_sets, **kwargs))
+    assert info['bads'] == orig_bads
+    monkeypatch.setattr(utils, '_meg_field_system', lambda *args: None)
+    want = list(_interp_matrices(info, picks, dots, bad_sets, **kwargs))
+    for bads, this_got, this_computed, this_want in zip(
+            bad_sets, got, computed, want):
+        assert this_got.shape == (len(bads), len(picks))
+        assert_array_equal(this_got[:, [names.index(ch) for ch in bads]], 0)
+        atol = 1e-9 * np.abs(this_want).max()
+        assert_allclose(this_got, this_want, rtol=0, atol=atol)
+        assert_allclose(this_computed, this_want, rtol=0, atol=atol)
+
+
+@testing.requires_testing_data
+def test_meg_field_system_is_for_valid_meg_only():
+    """Test that other channels are left to MNE-Python and its checks."""
+    info = _meg_info(raw_fname)
+    meg = mne.pick_types(info, meg=True, exclude=[])[:20]
+    eeg = mne.pick_types(info, meg=False, eeg=True, exclude=[])[:3]
+    assert _meg_field_system(info, meg) is not None
+    assert _meg_field_system(info, np.r_[meg, meg[0]]) is None
+    assert _meg_field_system(info, np.r_[meg, eeg]) is None
+    assert _meg_field_system(info, eeg) is None
+    assert _meg_field_system(info, meg[:0]) is None
+    # nothing to interpolate from
+    names = [info['ch_names'][pick] for pick in meg]
+    with pytest.raises(ValueError):
+        list(_interp_matrices(info, meg, None, [names], mode='fast',
+                              desc='', verbose=False))
+
+
+@testing.requires_testing_data
+@pytest.mark.skipif(not utils._has_interp_data(), reason='MNE-Python < 1.14')
+def test_meg_interp_data_of_other_positions():
+    """Test that the interpolation data must be for the same sensors."""
+    info = _meg_info(raw_fname)
+    picks = mne.pick_types(info, meg='mag', exclude=[])[:20]
+    dots = _precompute_interp(info, picks)
+    info['chs'][picks[3]]['loc'][0] += 1e-3
+    assert _meg_field_system(info, picks, dots) is None
+    with pytest.raises(ValueError, match='positions do not match'):
+        list(_interp_matrices(
+            info, picks, dots, [[info['ch_names'][picks[0]]]], mode='fast',
+            desc='', verbose=False))
