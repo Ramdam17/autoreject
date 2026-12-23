@@ -87,7 +87,8 @@ What differs from the default:
 
 - The score of a split is the mean squared error, not its square root, for which
   no such closed form is known. The two can select different parameters.
-- The test set contains about a fifth of the epochs, rounded to an odd number.
+- The size of the test set is odd: a fifth of the epochs, rounded up, minus one if
+  that is even. It is a single epoch for up to 10 epochs.
   When computing the thresholds, the original epochs and their interpolated copies
   are not stratified.
 - All the peak-to-peak values are candidate thresholds. There is no Bayesian
@@ -98,13 +99,21 @@ What to be aware of:
 
 - It removes the variability due to the splits, not the one due to the data: with
   an epoch more or less, the selected parameters can still change.
-- The computation time grows with the fourth power of the number of epochs. Use
-  ``n_jobs`` for long recordings.
+- Long recordings are slow. A part of the computation time grows with the fourth
+  power of the number of epochs, and another one with its square times the number
+  of channels and of time points. For 480 epochs of 64 channels and 500 time
+  points, the thresholds took 25 seconds with 4 threads on an Apple M4 Max, and
+  the process used 1.7 GB of memory. Use ``n_jobs`` to set the number of threads.
 - With 10 to 30 epochs of which 30% or more are bad, it left slightly more bad
   segments undetected in simulations than an average over 10,000 random splits.
+- Like the default, it kept about 70% of the epochs whose artifacts are shared by
+  all the channels in simulations. The correlations between channels were then
+  slightly less accurate than with an average over 10,000 random splits.
 - It was evaluated on EEG data only, not on MEG or on several channel types.
 
-It needs ``numba``.
+It needs ``numba``. The compiled code is cached next to the package or in the home
+directory. If neither is writable, it is compiled again in each process, unless
+``NUMBA_CACHE_DIR`` is set to a writable directory.
 
 References
 ----------

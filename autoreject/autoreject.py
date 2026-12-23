@@ -957,8 +957,9 @@ class AutoReject:
     cv : int | sklearn.model_selection object | 'exact'
         Defaults to cv=10. With 'exact', ``n_interpolate`` and ``consensus``
         are chosen by the mean squared error over all possible splits with
-        about a fifth of the epochs in the test set, computed exactly. The
-        result then does not depend on the order of the epochs (see
+        about a fifth of the epochs in the test set, computed exactly. If
+        ``thresh_method='exact'`` too, the result does not depend on
+        ``random_state`` nor on the order of the epochs (see
         :ref:`exact_cv`). It needs ``numba``.
     picks : str | list | slice | None
         Channels to include. Slices and lists of integers will be
@@ -1137,7 +1138,7 @@ class AutoReject:
 
             mean_loss = this_loss.mean(axis=-1)
             if isinstance(self.cv_, str):  # 'exact'
-                best = _import_exact()._first_minimum(mean_loss)
+                best = _import_exact()._first_minimum(mean_loss, ch_type)
             else:
                 best = mean_loss.argmin()
             best_idx, best_jdx = np.unravel_index(best, mean_loss.shape)

@@ -38,6 +38,7 @@ exact leave-p-out cross-validation in another setting.
 
 from contextlib import contextmanager
 from math import ceil, lgamma
+from threading import Lock
 
 import numba as nb
 import numpy as np
@@ -55,17 +56,33 @@ _LOG_NEGLIGIBLE = -70.
 # otherwise decide between candidates whose losses are mathematically equal.
 _TIE_RTOL = 1e-10
 _N_CONST = 6
+_lock = Lock()
+
+
+def _njit(**kwargs):
+    """Compile with numba, and cache the result if a directory is writable."""
+    def decorator(func):
+        try:
+            return nb.njit(cache=True, **kwargs)(func)
+        except RuntimeError:  # e.g., a read-only installation and home
+            return nb.njit(**kwargs)(func)
+    return decorator
 
 
 @contextmanager
 def _numba_threads(n_jobs):
-    """Limit the number of threads (the results do not depend on it)."""
-    before = nb.get_num_threads()
-    nb.set_num_threads(max(1, min(effective_n_jobs(n_jobs), before)))
-    try:
-        yield
-    finally:
-        nb.set_num_threads(before)
+    """Limit the number of threads (the results do not depend on it).
+
+    One thread at a time can enter: numba's default threading layer aborts the
+    process if two of them run parallel code concurrently.
+    """
+    with _lock:
+        before = nb.get_num_threads()
+        nb.set_num_threads(max(1, min(effective_n_jobs(n_jobs), before)))
+        try:
+            yield
+        finally:
+            nb.set_num_threads(before)
 
 
 def _odd_test_size(n):
@@ -74,13 +91,15 @@ def _odd_test_size(n):
     return max(1, m if m % 2 else m - 1)
 
 
-def _first_minimum(loss):
+def _first_minimum(loss, ch_type=None):
     """Get the flat index of the first loss that is tied with the minimum."""
     flat = np.ravel(loss)
     low = flat.min()
     if not np.isfinite(low):
-        raise ValueError('No candidate has a finite loss: every one of them '
-                         'rejects all the epochs.')
+        where = '' if ch_type is None else ' for the %s channels' % ch_type
+        raise ValueError('No candidate has a finite loss%s: each of them '
+                         'rejects all the epochs, or has a consensus that is '
+                         'not above n_interpolate.' % where)
     return int(np.argmax(flat <= low * (1. + _TIE_RTOL)))
 
 
@@ -88,6 +107,9 @@ def _check_input(n, m, *arrays):
     # a NaN sorts as the largest value and would yield a finite, wrong loss
     if not all(np.isfinite(a).all() for a in arrays):
         raise ValueError('The data must be finite.')
+    if n < 2:
+        raise ValueError('The exact cross-validation needs at least 2 epochs, '
+                         'got %d.' % n)
     if m % 2 == 0 or not 1 <= m < n:
         raise ValueError('The test size must be odd and between 1 and %d, '
                          'got %d.' % (n - 1, m))
@@ -110,7 +132,7 @@ def _median_rank_law(n, m, lf):
     return r[keep].astype(np.int64), np.exp(log_w[keep])
 
 
-@nb.njit(cache=True)
+@_njit()
 def _hypergeometric(pop, kept, h, lf, out):  # pragma: no cover
     """Set out[a] = P(a kept epochs among h drawn from pop), get the range."""
     lo = max(0, h - (pop - kept))
@@ -128,7 +150,7 @@ def _hypergeometric(pop, kept, h, lf, out):  # pragma: no cover
     return first, last
 
 
-@nb.njit(cache=True)
+@_njit()
 def _constants(n, h, r, w, lf):  # pragma: no cover
     """Get the constants for every (p, u) at median rank r, times w.
 
@@ -192,7 +214,7 @@ def _quadratic(c, x, mp, sp, p, mu, su, u):  # pragma: no cover
             c[4] * vp + c[5] * vu)
 
 
-@nb.njit(parallel=True, cache=True)
+@_njit(parallel=True)
 def _thresh_kernel(xg, rank, n_ch, h, ranks, w, lf):  # pragma: no cover
     """Get the loss for each median rank, channel and candidate threshold.
 
@@ -285,7 +307,7 @@ def _exact_threshes(X, n_jobs=1):
             for thresh, this_loss in zip(threshes, loss)]
 
 
-@nb.njit(parallel=True, cache=True)
+@_njit(parallel=True)
 def _tables(n, h, ranks, w, totals, lf):  # pragma: no cover
     """Get the constants for p + u in totals, as [rank, total, p]."""
     out = np.zeros((len(ranks), len(totals), n + 1, _N_CONST))
@@ -299,7 +321,7 @@ def _tables(n, h, ranks, w, totals, lf):  # pragma: no cover
     return out
 
 
-@nb.njit(parallel=True, cache=True)
+@_njit(parallel=True)
 def _consensus_kernel(xs, zs, keep, col, ranks, tab):  # pragma: no cover
     """Get the loss of each channel and time point for one set of kept epochs."""
     n_coord, n = xs.shape
