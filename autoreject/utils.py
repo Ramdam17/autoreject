@@ -251,7 +251,7 @@ def _interp_matrices(info, picks, dots, bad_sets, mode, desc, verbose,
     are not interpolated (e.g., not MEG or EEG) leave the data as is.
     """
     picks = np.asarray(picks)
-    inverse = _eeg_spline_inverse(info, picks)
+    inverse = _eeg_spline_inverse(info, picks, dots)
     if inverse is not None:
         idx = {info['ch_names'][pick]: ii for ii, pick in enumerate(picks)}
         for bads in _pbar(bad_sets, desc=desc, verbose=verbose, **kwargs):
@@ -279,23 +279,33 @@ def _interp_matrices(info, picks, dots, bad_sets, mode, desc, verbose,
             evoked.data[bads_idx] = eye[bads_idx]
 
 
-def _eeg_spline_inverse(info, picks, alpha=1e-5):
+def _eeg_spline_inverse(info, picks, dots=None, alpha=1e-5):
     """Invert the spherical spline system of all the picks, once.
 
     This is the matrix that MNE-Python's ``_make_interpolation_matrix`` builds
     and inverts for the good channels of each set of bads, with the same
     regularization, here for all the channels.
 
-    Returns None if the picks are not all EEG channels with a valid position.
+    Returns None, to leave the picks to MNE-Python and its checks, if they are
+    not distinct EEG channels with a valid position, or if the interpolation
+    data in ``dots`` (MNE-Python 1.14+) is for other positions.
     """
     from mne.channels.interpolation import _calc_g
-    if any(channel_type(info, pick) != 'eeg' for pick in picks):
+    if (len(set(picks)) < len(picks) or
+            any(channel_type(info, pick) != 'eeg' for pick in picks)):
         return None
     # the origin is zero, as in _INTERP_ORIGINS
     pos = np.array([info['chs'][pick]['loc'][:3] for pick in picks])
     norm = np.linalg.norm(pos, axis=1, keepdims=True)
     if not (np.isfinite(norm).all() and norm.all()):
         return None
+    if isinstance(dots, dict) and 'eeg' in dots:
+        loc_of = dict(zip(dots['eeg']['ch_names'], dots['eeg']['locs']))
+        locs = [loc_of.get(info['ch_names'][pick], np.full(3, np.nan))
+                for pick in picks]
+        # the tolerance of MNE-Python, in meters
+        if not np.allclose(pos, locs, rtol=0, atol=1e-6):
+            return None
     pos /= norm
     n = len(pos)
     system = np.ones((n + 1, n + 1))
@@ -310,8 +320,8 @@ def _eeg_interp_matrix(inverse, bads):
 
     With ``M`` the inverse of the system of all the channels, eliminating the
     bads from the system gives their weights on the goods as
-    ``-inv(M[bads, bads]) @ M[bads, goods]``. There is only a system of the size
-    of the bads to solve, instead of one of the size of the goods.
+    ``-inv(M[bads, bads]) @ M[bads, goods]``. There is only a system of the
+    size of the bads to solve, instead of one of the size of the goods.
     """
     n = len(inverse) - 1
     weights = np.zeros((len(bads), n))

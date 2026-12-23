@@ -99,6 +99,8 @@ def test_interp_matrices_checks(monkeypatch):
         return check(self, *args, **kwargs)
 
     monkeypatch.setattr(mne.Info, '_check_consistency', counted)
+    # go through MNE-Python, as for MEG
+    monkeypatch.setattr(utils, '_eeg_spline_inverse', lambda *args: None)
     _clean_by_interp(epochs, verbose=False)
     assert len(epochs.ch_names) > 50
     assert n_checks[0] < 10  # not once per channel
@@ -256,3 +258,44 @@ def test_eeg_spline_inverse_is_for_valid_eeg_only():
         assert _eeg_spline_inverse(this_info, np.arange(5, 15)) is not None
     info.set_channel_types({info['ch_names'][4]: 'eog'}, verbose='error')
     assert _eeg_spline_inverse(info, picks) is None
+
+
+def test_eeg_spline_inverse_of_repeated_picks():
+    """Test that repeated picks are still refused."""
+    info = _eeg_info()
+    assert _eeg_spline_inverse(info, np.array([0, 0, 1, 2, 3])) is None
+    data = np.random.default_rng(0).normal(size=(2, len(info['chs']), 10))
+    epochs = mne.EpochsArray(data, info, verbose=False)
+    with pytest.raises(ValueError):
+        clean_by_interp(epochs, picks=[0, 0, 1, 2, 3], verbose=False)
+
+
+def test_eeg_spline_inverse_checks_interp_data():
+    """Test that interpolation data for other positions is not ignored."""
+    info = _eeg_info()
+    picks = np.arange(10)
+    locs = np.array([ch['loc'][:3] for ch in info['chs']])
+    dots = dict(eeg=dict(ch_names=info['ch_names'], locs=locs))
+    want = _eeg_spline_inverse(info, picks)
+    assert_array_equal(_eeg_spline_inverse(info, picks, dots), want)
+    missing = dict(eeg=dict(ch_names=info['ch_names'][1:], locs=locs[1:]))
+    assert _eeg_spline_inverse(info, picks, missing) is None
+    moved = locs.copy()
+    moved[4, 0] += 1e-3
+    dots['eeg']['locs'] = moved
+    assert _eeg_spline_inverse(info, picks, dots) is None
+    # only the positions of the picks matter
+    assert _eeg_spline_inverse(info, np.arange(5, 15), dots) is not None
+
+
+def test_interp_data_of_other_positions():
+    """Test that MNE-Python refuses interpolation data that do not match."""
+    if not utils._has_interp_data():
+        pytest.skip('Requires MNE-Python 1.14+')
+    info = _eeg_info()
+    picks = np.arange(len(info['ch_names']))
+    dots = utils._precompute_interp(info, picks)
+    info['chs'][4]['loc'][0] += 1e-3
+    with pytest.raises(ValueError, match='positions do not match'):
+        list(_interp_matrices(info, picks, dots, [['Fp1']], mode='accurate',
+                              desc='', verbose=False))
