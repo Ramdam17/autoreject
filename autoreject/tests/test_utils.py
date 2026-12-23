@@ -13,7 +13,8 @@ from mne import io
 from autoreject import utils
 from autoreject.autoreject import _interpolate_bad_epochs
 from autoreject.utils import clean_by_interp, interpolate_bads
-from autoreject.utils import (_clean_by_interp, _handle_picks,
+from autoreject.utils import (_clean_by_interp, _eeg_spline_inverse,
+                              _handle_picks, _interp_matrices,
                               _interpolate_bads_eeg, _precompute_interp)
 
 data_path = testing.data_path(download=False)
@@ -189,3 +190,69 @@ def test_interpolation_one_at_a_time(interp_data, monkeypatch):
     assert got.info['bads'] == bads
     assert_array_equal(got._data[1], epochs._data[1])
     _assert_close_by_type(epochs.info, got._data, want._data)
+
+
+def _eeg_info(montage='biosemi64'):
+    montage = mne.channels.make_standard_montage(montage)
+    info = mne.create_info(montage.ch_names, 100., 'eeg')
+    return info.set_montage(montage)
+
+
+def _matrices(info, picks, bad_sets):
+    return list(_interp_matrices(info, picks, None, bad_sets, mode='accurate',
+                                 desc='', verbose=False))
+
+
+@pytest.mark.parametrize('montage', ('biosemi64', 'GSN-HydroCel-128'))
+def test_eeg_matrices_from_one_inverse(montage, monkeypatch):
+    """Test the EEG matrices against one interpolation per set of bads."""
+    info = _eeg_info(montage)
+    n = len(info['ch_names'])
+    rng = np.random.default_rng(0)
+    # not all channels are picked, and the picks are not sorted
+    picks = rng.permutation(n)[:n - 5]
+    names = [info['ch_names'][pick] for pick in picks]
+    sizes = [1, 2, 7, 32, len(picks) - 2, len(picks) - 1]
+    bad_sets = [list(rng.choice(names, size, replace=False))
+                for size in sizes]
+    assert _eeg_spline_inverse(info, picks) is not None
+    # nothing to interpolate from
+    assert_array_equal(_matrices(info, picks, [names])[0], 0)
+    got = _matrices(info, picks, bad_sets)
+    monkeypatch.setattr(utils, '_eeg_spline_inverse', lambda *args: None)
+    want = _matrices(info, picks, bad_sets)
+    for bads, this_got, this_want in zip(bad_sets, got, want):
+        assert this_got.shape == (len(bads), len(picks))
+        idx = [names.index(ch) for ch in bads]
+        assert_array_equal(this_got[:, idx], 0)
+        assert_allclose(this_got, this_want, atol=1e-8)
+        # a constant is interpolated as itself
+        assert_allclose(this_got.sum(axis=1), 1., atol=1e-8)
+
+
+def test_eeg_matrices_of_sensors_at_the_same_place(monkeypatch):
+    """Test that the regularization covers sensors with equal positions."""
+    info = _eeg_info()
+    info['chs'][3]['loc'][:3] = info['chs'][9]['loc'][:3]
+    picks = np.arange(len(info['ch_names']))
+    names = info['ch_names']
+    bad_sets = [[names[3]], [names[3], names[9]], [names[20]]]
+    got = _matrices(info, picks, bad_sets)
+    monkeypatch.setattr(utils, '_eeg_spline_inverse', lambda *args: None)
+    want = _matrices(info, picks, bad_sets)
+    for this_got, this_want in zip(got, want):
+        assert_allclose(this_got, this_want, atol=1e-8)
+
+
+def test_eeg_spline_inverse_is_for_valid_eeg_only():
+    """Test that other channels are left to the general function."""
+    info = _eeg_info()
+    picks = np.arange(10)
+    assert _eeg_spline_inverse(info, picks).shape == (11, 11)
+    for bad_loc in (np.nan, 0.):
+        this_info = info.copy()
+        this_info['chs'][4]['loc'][:3] = bad_loc
+        assert _eeg_spline_inverse(this_info, picks) is None
+        assert _eeg_spline_inverse(this_info, np.arange(5, 15)) is not None
+    info.set_channel_types({info['ch_names'][4]: 'eog'}, verbose='error')
+    assert _eeg_spline_inverse(info, picks) is None

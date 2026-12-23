@@ -251,6 +251,12 @@ def _interp_matrices(info, picks, dots, bad_sets, mode, desc, verbose,
     are not interpolated (e.g., not MEG or EEG) leave the data as is.
     """
     picks = np.asarray(picks)
+    inverse = _eeg_spline_inverse(info, picks)
+    if inverse is not None:
+        idx = {info['ch_names'][pick]: ii for ii, pick in enumerate(picks)}
+        for bads in _pbar(bad_sets, desc=desc, verbose=verbose, **kwargs):
+            yield _eeg_interp_matrix(inverse, [idx[ch] for ch in bads])
+        return
     eye = np.eye(len(picks))
     evoked = mne.EvokedArray(eye.copy(), pick_info(info, picks),
                              verbose=False)
@@ -271,6 +277,49 @@ def _interp_matrices(info, picks, dots, bad_sets, mode, desc, verbose,
                              reset_bads=True, mode=mode)
             yield evoked.data[bads_idx]  # a copy, as it is fancy indexing
             evoked.data[bads_idx] = eye[bads_idx]
+
+
+def _eeg_spline_inverse(info, picks, alpha=1e-5):
+    """Invert the spherical spline system of all the picks, once.
+
+    This is the matrix that MNE-Python's ``_make_interpolation_matrix`` builds
+    and inverts for the good channels of each set of bads, with the same
+    regularization, here for all the channels.
+
+    Returns None if the picks are not all EEG channels with a valid position.
+    """
+    from mne.channels.interpolation import _calc_g
+    if any(channel_type(info, pick) != 'eeg' for pick in picks):
+        return None
+    # the origin is zero, as in _INTERP_ORIGINS
+    pos = np.array([info['chs'][pick]['loc'][:3] for pick in picks])
+    norm = np.linalg.norm(pos, axis=1, keepdims=True)
+    if not (np.isfinite(norm).all() and norm.all()):
+        return None
+    pos /= norm
+    n = len(pos)
+    system = np.ones((n + 1, n + 1))
+    system[:n, :n] = _calc_g(pos @ pos.T)
+    system.flat[:n * (n + 2):n + 2] += alpha
+    system[n, n] = 0.
+    return np.linalg.inv(system)
+
+
+def _eeg_interp_matrix(inverse, bads):
+    """Get the matrix that interpolates the bads from all the other channels.
+
+    With ``M`` the inverse of the system of all the channels, eliminating the
+    bads from the system gives their weights on the goods as
+    ``-inv(M[bads, bads]) @ M[bads, goods]``. There is only a system of the size
+    of the bads to solve, instead of one of the size of the goods.
+    """
+    n = len(inverse) - 1
+    weights = np.zeros((len(bads), n))
+    goods = np.setdiff1d(np.arange(n), bads)
+    if len(goods) > 0:
+        weights[:, goods] = -np.linalg.solve(
+            inverse[np.ix_(bads, bads)], inverse[np.ix_(bads, goods)])
+    return weights
 
 
 # Origins (head frame, in meters) used for EEG (spherical spline) and MEG
