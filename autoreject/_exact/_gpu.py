@@ -32,6 +32,7 @@ from . import _gpu_pruning, _numba
 from ._common import (BaseConsensusLoss, check_data, log_factorials,
                       median_rank_law, sort_epochs, used_mass)
 from ._numba import _njit, hypergeometric, numba_threads
+from ._numba_tables import tables
 
 logger = logging.getLogger(__name__)
 
@@ -377,7 +378,7 @@ def _settle_threshes(X, m, order, last, loss):
     for start in range(0, len(positions), block):
         some = positions[start:start + block]
         sizes = np.unique(np.r_[some, some + 1])
-        tab = _numba.tables(n, m // 2, ranks, w, sizes, lf)
+        tab = tables(n, m // 2, ranks, w, sizes, lf)
         mass = used_mass(n, m, some + 1, lf)
         for ch, mine in todo.items():
             by_value = np.argsort(X[:, ch], axis=0, kind='stable')
@@ -406,8 +407,8 @@ class GpuConsensusLoss(BaseConsensusLoss):
         n, self.n_ch, n_t = X.shape
         itemsize = np.dtype(self.dtype).itemsize
         with numba_threads(self.n_jobs):
-            tab = _numba.tables(n, self.m // 2, self.ranks, self.weights,
-                                self.totals, self.lf)
+            tab = tables(n, self.m // 2, self.ranks, self.weights,
+                         self.totals, self.lf)
             self.center, self.scale = _center_and_scale(X)
         self.unit = tab.max() or 1.  # zero if a test set has all that is kept
         self.tab = tab / self.unit

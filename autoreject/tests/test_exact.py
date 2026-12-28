@@ -407,6 +407,22 @@ def test_exact_pruning(kind, backend, monkeypatch):
             [first_minimum(this_loss) for this_loss in loss])
 
 
+@pytest.mark.parametrize('n', (90, 240))
+def test_exact_tables(n, monkeypatch):
+    """Test the constants from the series against the sum over all the counts."""
+    _skip_if_missing('numba')
+    from autoreject._exact import _numba_tables
+    m = _common.odd_test_size(n)
+    lf = _common.log_factorials(n)
+    args = (n, m // 2, *_common.median_rank_law(n, m, lf))
+    totals = np.r_[:4, n // 4, n // 2, n - 2:n + 1]  # all of n is impossible
+    monkeypatch.setattr(_numba_tables, '_MIN_SERIES', n + 1)
+    expected = _numba_tables.tables(*args, totals, lf)
+    monkeypatch.setattr(_numba_tables, '_MIN_SERIES', n)
+    got = _numba_tables.tables(*args, totals, lf)
+    assert_allclose(got, expected, rtol=1e-10, atol=1e-13 * expected.max())
+
+
 def test_exact_gpu_overflow(gpu):
     """Test interpolated data much larger than a flat raw channel."""
     rng = np.random.default_rng(0)

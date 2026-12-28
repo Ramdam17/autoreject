@@ -214,46 +214,6 @@ def thresh_loss(X, m=None, n_jobs=1):
     return threshes, np.take_along_axis(loss, last, axis=1)
 
 
-@_njit(parallel=True, fastmath={'reassoc', 'contract', 'nsz'})
-def tables(n, h, ranks, w, totals, lf):  # pragma: no cover
-    """Get the constants for p + u in totals only, as [rank, total, p].
-
-    The additions can be reordered, for the innermost loop to be vectorized.
-    """
-    out = np.zeros((len(ranks), len(totals), n + 1, _N_CONST))
-    inv2 = np.zeros(n + 1)  # splits without any kept train epoch are left out
-    for size in range(1, n + 1):
-        inv2[size] = 1. / size / size
-    for i in nb.prange(len(ranks)):
-        r = ranks[i]
-        above = n - 1 - r
-        pa, pb = np.empty(h + 1), np.empty(h + 1)
-        for j in range(len(totals)):
-            for p in range(max(0, totals[j] - above), min(r, totals[j]) + 1):
-                u = totals[j] - p
-                a0, a1 = hypergeometric(r, p, h, lf, pa)
-                b0, b1 = hypergeometric(above, u, h, lf, pb)
-                for a in range(a0, a1 + 1):
-                    d = p - a
-                    s0 = s1 = s2 = s3 = 0.
-                    for b in range(b0, b1 + 1):
-                        k = u - b
-                        i2 = pb[b] * inv2[d + k]
-                        s0 += i2
-                        s1 += k * i2
-                        s2 += k * k * i2
-                        s3 += b * k * i2
-                    q = pa[a] * w[i]
-                    out[i, j, p, 0] += q * d * d * s0
-                    out[i, j, p, 1] += q * d * s1
-                    out[i, j, p, 2] += q * s2
-                    if p > 0:
-                        out[i, j, p, 3] += q * a * d / p * s0
-                    if u > 0:
-                        out[i, j, p, 4] += q * s3 / u
-    return out
-
-
 @_njit(parallel=True)
 def consensus_kernel(xs, zs, keep, col, ranks, tab):  # pragma: no cover
     """Get the loss of each channel and time point for one set of kept epochs.
@@ -303,6 +263,7 @@ class ConsensusLoss(BaseConsensusLoss):
         # around the median value: a large offset would cost precision
         self.center = self.xs[:, self.n // 2:self.n // 2 + 1].copy()
         self.xs -= self.center
+        from ._numba_tables import tables
         with numba_threads(self.n_jobs):
             self.tab = tables(self.n, self.m // 2, self.ranks, self.weights,
                               self.totals, self.lf)

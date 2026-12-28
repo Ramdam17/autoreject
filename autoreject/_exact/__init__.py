@@ -44,7 +44,8 @@ other parameters. They select the same parameters:
 - ``_cuda`` runs on an NVIDIA GPU, in double precision.
 
 With many epochs, all of them rule out most thresholds before computing their
-loss, see ``_numba_pruning``.
+loss, see ``_numba_pruning``. The constants of the loss of the other parameters
+then come from a series, see ``_numba_tables``, except in ``_numpy``.
 """
 # License: BSD-3-Clause
 
