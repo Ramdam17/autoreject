@@ -5,10 +5,19 @@ The method and the constants are the ones of _numba_pruning, which explains them
 # License: BSD-3-Clause
 
 import numpy as np
+from joblib import Parallel, delayed, effective_n_jobs
 
 from ._common import log_probability, median_rank_law
 from ._pruning_constants import (BINOMIAL, CONVERGED, MARGIN, MAX_REL_VAR,
                                  MIN_MEAN, NEGLIGIBLE, ORDER)
+
+
+def threads(n_jobs):
+    """Get what runs delayed calls in n_jobs threads, and keeps their order.
+
+    NumPy lets several threads run at the same time on arrays of this size.
+    """
+    return Parallel(n_jobs=n_jobs, prefer='threads')
 
 
 def _train_size_law(n, m, lf):
@@ -26,18 +35,17 @@ def _train_size_law(n, m, lf):
     return inverse.ravel(), spread, empty
 
 
-def _centered_moments(pops, n, h, lf):
-    """Get E[(a - E[a]) ** j], as [pop, kept, j], for a kept among h drawn."""
-    out = np.zeros((len(pops), n + 1, ORDER + 2))
+def _centered_moments(pop, n, h, lf):
+    """Get E[(a - E[a]) ** j], as [kept, j], for a kept among h of pop."""
+    out = np.zeros((n + 1, ORDER + 2))
     a = np.arange(h + 1)[None]
-    for this_out, pop in zip(out, pops):
-        kept = np.arange(pop + 1)[:, None]
-        power = np.exp(log_probability(pop, kept, h, a, lf))
-        power /= power.sum(axis=1, keepdims=True)
-        dev = a - h * kept / max(pop, 1)
-        for j in range(ORDER + 2):
-            this_out[:pop + 1, j] = power.sum(axis=1)
-            power *= dev
+    kept = np.arange(pop + 1)[:, None]
+    power = np.exp(log_probability(pop, kept, h, a, lf))
+    power /= power.sum(axis=1, keepdims=True)
+    dev = a - h * kept / max(pop, 1)
+    for j in range(ORDER + 2):
+        out[:pop + 1, j] = power.sum(axis=1)
+        power *= dev
     return out
 
 
@@ -194,7 +202,15 @@ def _loss(channel, size, h, ranks, w, inverse, moments, lf):
     return (mu ** 2 + s2 * (inverse[size - 1] - 1. / size) + rest).mean()
 
 
-def pruned_loss(X, order, last, m, lf):
+def _candidates(x, last, h, ranks, w, law):
+    """Get one channel, and the candidates of it that can be the best."""
+    channel = _Channel(x, ranks, w)
+    lower, upper = _bounds(channel, h, ranks, w, *law)
+    possible = lower[last] <= upper[last].min() * (1. + MARGIN)
+    return channel, np.unique(last[possible])
+
+
+def pruned_loss(X, order, last, m, lf, n_jobs=1):
     """Get the exact loss of the candidates that can be the best ones.
 
     Parameters
@@ -207,6 +223,8 @@ def pruned_loss(X, order, last, m, lf):
         The (odd) number of test epochs.
     lf : array, shape (n_epochs + 1,)
         The logarithms of the factorials.
+    n_jobs : int
+        The number of threads.
 
     Returns
     -------
@@ -217,13 +235,23 @@ def pruned_loss(X, order, last, m, lf):
     n, h = len(X), m // 2
     ranks, w = median_rank_law(n, m, lf)
     law = _train_size_law(n, m, lf)
-    moments = _centered_moments(np.arange(ranks[0], n - ranks[0]), n, h, lf)
+    run = threads(n_jobs)
+    moments = np.stack(run(delayed(_centered_moments)(pop, n, h, lf)
+                           for pop in range(ranks[0], n - ranks[0])))
     loss = np.full(last.shape, np.inf)
-    for ch, this_last in enumerate(last):
-        channel = _Channel(X[order[:, ch], ch], ranks, w)
-        lower, upper = _bounds(channel, h, ranks, w, *law)
-        possible = lower[this_last] <= upper[this_last].min() * (1. + MARGIN)
-        for position in np.unique(this_last[possible]):
-            loss[ch, position] = _loss(
-                channel, position + 1, h, ranks, w, law[0], moments, lf)
+    # A channel can have a hundred times the candidates of another one, so the
+    # threads share the candidates. A few channels at a time, for the memory.
+    step = 2 * effective_n_jobs(n_jobs)
+    for start in range(0, len(last), step):
+        chs = range(start, min(start + step, len(last)))
+        found = run(delayed(_candidates)(
+            X[order[:, ch], ch], last[ch], h, ranks, w, law) for ch in chs)
+        jobs = [(ch, channel, position)
+                for ch, (channel, positions) in zip(chs, found)
+                for position in positions]
+        values = run(delayed(_loss)(
+            channel, position + 1, h, ranks, w, law[0], moments, lf)
+            for _, channel, position in jobs)
+        for (ch, _, position), value in zip(jobs, values):
+            loss[ch, position] = value
     return np.take_along_axis(loss, last, axis=1)

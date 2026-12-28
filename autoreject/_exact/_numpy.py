@@ -1,16 +1,18 @@
 """Exact cross-validated loss with NumPy only.
 
 The sums over the number of test epochs are matrix products, and the loops over
-the epochs are cumulative sums. It has a single thread, except for the matrix
-products, whose threads are the ones of the BLAS library.
+the epochs are cumulative sums. The channels, the ranks of the median and the
+blocks of coordinates are shared between n_jobs threads, which NumPy lets run
+at the same time on arrays of this size. The result does not depend on n_jobs.
 """
 # License: BSD-3-Clause
 
 import numpy as np
+from joblib import delayed, effective_n_jobs
 
 from ._common import (LOG_NEGLIGIBLE, BaseConsensusLoss, check_data,
                       log_factorials, median_rank_law, sort_epochs, used_mass)
-from ._numpy_pruning import pruned_loss
+from ._numpy_pruning import pruned_loss, threads
 
 # Number of values (epochs times time points) processed at once, for the working
 # arrays to stay in the cache of the processor. The result does not depend on it.
@@ -109,19 +111,24 @@ def _slices(n, size):
             for start in range(0, size, step)]
 
 
-def thresh_loss(X, m=None, n_jobs=1):
-    """Get the exact loss of the thresholds, see the numba version."""
-    X, m = check_data(X, m)
-    n, n_ch, n_t = X.shape
-    lf = log_factorials(n)
-    ranks, w = median_rank_law(n, m, lf)
-    order, threshes, last = sort_epochs(X)
-    if n >= _MIN_PRUNED:
-        return threshes, pruned_loss(X, order, last, m, lf)
+def _total_loss(X, n, m, ranks, w, lf):
+    """Get the loss of every candidate of some channels, before scaling.
+
+    Parameters
+    ----------
+    X : array, shape (n_epochs, n_channels, n_times)
+        The data of these channels, each sorted by peak-to-peak.
+
+    Returns
+    -------
+    total : array, shape (n_channels, n_epochs)
+        The sum over the time points and the ranks of the median.
+    """
+    n_ch, n_t = X.shape[1:]
     blocks = list()
     for ch in range(n_ch):
         for times in _slices(n, n_t):
-            x = X[order[:, ch], ch, times]
+            x = X[:, ch, times]
             by_value = np.argsort(x, axis=0, kind='stable')
             rank = np.empty(x.shape, dtype=np.int32)
             np.put_along_axis(rank, by_value,
@@ -157,6 +164,26 @@ def thresh_loss(X, m=None, n_jobs=1):
             value += np.multiply(weights[..., 3], sums[:, 2], out=term)
             value += np.multiply(weights[..., 4], sums[:, 3], out=term)
             total[ch] += value.sum(axis=1)
+    return total
+
+
+def thresh_loss(X, m=None, n_jobs=1):
+    """Get the exact loss of the thresholds, see the numba version."""
+    X, m = check_data(X, m)
+    n, n_ch, n_t = X.shape
+    lf = log_factorials(n)
+    ranks, w = median_rank_law(n, m, lf)
+    order, threshes, last = sort_epochs(X)
+    if n >= _MIN_PRUNED:
+        return threshes, pruned_loss(X, order, last, m, lf, n_jobs)
+    # each thread gets its share of the channels, and its own working arrays
+    shares = np.array_split(
+        np.arange(n_ch), min(effective_n_jobs(n_jobs), n_ch))
+    total = np.concatenate(threads(n_jobs)(
+        delayed(_total_loss)(
+            np.take_along_axis(X[:, chs], order[:, chs, None], axis=0),
+            n, m, ranks, w, lf)
+        for chs in shares))
     loss = total / n_t / used_mass(n, m, np.arange(1, n + 1), lf)
     return threshes, np.take_along_axis(loss, last, axis=1)
 
@@ -171,24 +198,38 @@ class ConsensusLoss(BaseConsensusLoss):
         ordered = np.take_along_axis(X, self.order, axis=0)
         self.centre = ordered[n // 2].copy()
         self.medians = ordered[self.ranks] - self.centre
-        self.tab = np.zeros((len(self.ranks), len(self.totals), n + 1, 5))
-        for i, (r, weight) in enumerate(zip(self.ranks, self.weights)):
-            c = _constants(n, self.m // 2, r, weight, self.lf)
-            for j, size in enumerate(self.totals):
-                p = np.arange(max(0, size - (n - 1 - r)), min(r, size) + 1)
-                self.tab[i, j, p] = c[:, p, size - p].T
+        self.tab = np.stack(threads(self.n_jobs)(
+            delayed(self._table)(r, weight)
+            for r, weight in zip(self.ranks, self.weights)))
+
+    def _table(self, r, weight):
+        """Get the constants at median rank r, as [total, p, constant]."""
+        n = self.n
+        tab = np.zeros((len(self.totals), n + 1, 5))
+        c = _constants(n, self.m // 2, r, weight, self.lf)
+        for j, size in enumerate(self.totals):
+            p = np.arange(max(0, size - (n - 1 - r)), min(r, size) + 1)
+            tab[j, p] = c[:, p, size - p].T
+        return tab
 
     def _mean_squares(self, X_interp):
         Z = X_interp.reshape(self.n, -1)
         total = np.zeros(len(self.sets))
-        for coords in _slices(self.n, Z.shape[1]):
-            order = self.order[:, coords]
-            z = np.take_along_axis(Z[:, coords], order, axis=0)
-            z -= self.centre[coords]
-            for idx, keep in enumerate(self.sets):
-                total[idx] += self._sum(
-                    z, keep[order], self.medians[:, coords], idx)
+        # added in the order of the blocks, whatever the number of threads
+        for this_total in threads(self.n_jobs)(
+                delayed(self._block)(Z, coords)
+                for coords in _slices(self.n, Z.shape[1])):
+            total += this_total
         return total / Z.shape[1]
+
+    def _block(self, Z, coords):
+        """Get the sum of the expected squares of a block, for each set."""
+        order = self.order[:, coords]
+        z = np.take_along_axis(Z[:, coords], order, axis=0)
+        z -= self.centre[coords]
+        return np.array([
+            self._sum(z, keep[order], self.medians[:, coords], idx)
+            for idx, keep in enumerate(self.sets)])
 
     def _sum(self, z, keep, medians, idx):
         """Get the sum of the expected squares of some coordinates."""

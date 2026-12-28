@@ -396,6 +396,8 @@ def test_exact_pruning(kind, backend, monkeypatch):
                            np.linspace(1.2, 1.3, 163)]
     monkeypatch.setattr(holder or module, name, 2)
     got_threshes, got = module.thresh_loss(X)
+    # the number of threads changes neither what is ruled out nor a loss
+    assert_array_equal(got, module.thresh_loss(X, n_jobs=2)[1])
     reference = get_backend('numpy')
     monkeypatch.setattr(reference, '_MIN_PRUNED', np.inf)
     threshes, loss = reference.thresh_loss(X)
