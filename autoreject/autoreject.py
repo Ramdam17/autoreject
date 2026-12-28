@@ -29,11 +29,12 @@ from .utils import (_clean_by_interp, _interp_matrices, _get_epochs_type,
                     _get_interp_data, _restore_interp_data,
                     _get_picks_by_type, _pprint)
 from .bayesopt import expected_improvement, bayes_opt
+from . import _exact
 
 
 _INIT_PARAMS = ('consensus', 'n_interpolate', 'picks',
                 'verbose', 'n_jobs', 'cv', 'random_state',
-                'thresh_method')
+                'thresh_method', 'backend')
 
 _FIT_PARAMS = ('threshes_', 'n_interpolate_', 'consensus_',
                'dots', 'picks_', 'loss_')
@@ -44,17 +45,6 @@ def _restore_verbose(verbose):
     if isinstance(verbose, (int, np.integer)):
         verbose = bool(verbose)
     return verbose
-
-
-def _import_exact():
-    """Import the exact cross-validation, which needs numba."""
-    try:
-        from . import _exact
-    except ImportError as exc:
-        raise ImportError(
-            "cv='exact' and the 'exact' method for the thresholds need numba. "
-            "Install it with: pip install numba") from exc
-    return _exact
 
 
 def _slicemean(obj, this_slice, axis):
@@ -434,7 +424,7 @@ def _compute_thresh(this_data, method='bayesian_optimization',
 
 def compute_thresholds(epochs, method='bayesian_optimization',
                        random_state=None, picks=None, augment=True,
-                       verbose=True, n_jobs=1):
+                       verbose=True, n_jobs=1, backend='auto'):
     """Compute thresholds for each channel.
 
     Parameters
@@ -445,7 +435,7 @@ def compute_thresholds(epochs, method='bayesian_optimization',
         'bayesian_optimization', 'random_search', or 'exact'. With 'exact',
         every peak-to-peak value is tried, and scored by the mean squared error
         over all possible cross-validation splits, computed exactly (see
-        :ref:`exact_cv`). It needs ``numba``.
+        :ref:`exact_cv`).
     random_state : int | np.random.RandomState | None
         The seed of the pseudo random number generator to use.
         Defaults to None. Unused if ``method='exact'``.
@@ -466,6 +456,11 @@ def compute_thresholds(epochs, method='bayesian_optimization',
         If False, suppress all output messages.
     n_jobs : int
         Number of jobs to run in parallel
+    backend : 'auto' | 'numpy' | 'numba' | 'gpu'
+        What computes the exact cross-validation: NumPy, ``numba`` on the CPU,
+        or the GPU, with Metal on macOS and CUDA elsewhere. They select the
+        same parameters. If 'auto' (default), ``numba`` is used if it is
+        installed, and NumPy otherwise. Unused unless ``method='exact'``.
 
     Returns
     -------
@@ -481,16 +476,17 @@ def compute_thresholds(epochs, method='bayesian_optimization',
     """
     return _compute_thresholds(epochs, method=method,
                                random_state=random_state, picks=picks,
-                               augment=augment, verbose=verbose, n_jobs=n_jobs)
+                               augment=augment, verbose=verbose, n_jobs=n_jobs,
+                               backend=backend)
 
 
 def _compute_thresholds(epochs, method='bayesian_optimization',
                         random_state=None, picks=None, augment=True,
-                        dots=None, verbose=True, n_jobs=1):
+                        dots=None, verbose=True, n_jobs=1, backend='auto'):
     if method not in ['bayesian_optimization', 'random_search', 'exact']:
         raise ValueError('`method` param not recognized')
     if method == 'exact':  # fail before the interpolation if it is missing
-        exact = _import_exact()
+        _exact.get_backend(backend)
     picks = _handle_picks(info=epochs.info, picks=picks)
     _check_data(epochs, picks, verbose=verbose, check_loc=augment,
                 ch_constraint='data_channels')
@@ -504,7 +500,7 @@ def _compute_thresholds(epochs, method='bayesian_optimization',
             threshes.update(_compute_thresholds(
                 epochs=epochs, method=method, random_state=random_state,
                 picks=this_picks, augment=augment, dots=dots,
-                verbose=verbose, n_jobs=n_jobs))
+                verbose=verbose, n_jobs=n_jobs, backend=backend))
     else:
         n_epochs = len(epochs)
         data, y = epochs.get_data(copy=False), np.ones((n_epochs, ))
@@ -517,7 +513,8 @@ def _compute_thresholds(epochs, method='bayesian_optimization',
             y = np.r_[np.zeros((n_epochs, )), np.ones((n_epochs, ))]
         ch_names = epochs.ch_names
         if method == 'exact':  # all channels at once, they share most of it
-            threshes = exact._exact_threshes(data[:, picks], n_jobs=n_jobs)
+            threshes = _exact.exact_threshes(
+                data[:, picks], backend=backend, n_jobs=n_jobs)
             return {ch_names[p]: thresh for p, thresh in zip(picks, threshes)}
 
         cv = StratifiedShuffleSplit(n_splits=10, test_size=0.2,
@@ -850,7 +847,7 @@ def _interpolate_bad_epochs(
 
 
 def _run_local_reject_cv(epochs, thresh_func, picks_, n_interpolate, cv,
-                         consensus, dots, verbose, n_jobs=1):
+                         consensus, dots, verbose, n_jobs=1, backend='auto'):
     exact = isinstance(cv, str) and cv == 'exact'
     n_folds = 1 if exact else cv.get_n_splits()
     loss = np.zeros((len(consensus), len(n_interpolate),
@@ -875,7 +872,7 @@ def _run_local_reject_cv(epochs, thresh_func, picks_, n_interpolate, cv,
         # the epochs that _get_bad_epochs does not reject
         keep = bad_sensor_counts < np.multiply(
             consensus, n_channels)[:, np.newaxis]
-        exact_loss = _import_exact()._ExactConsensusLoss(
+        exact_loss = _exact.get_backend(backend).ConsensusLoss(
             X, keep, n_jobs=n_jobs)
         splits = medians = list()
     else:
@@ -931,6 +928,8 @@ def _run_local_reject_cv(epochs, thresh_func, picks_, n_interpolate, cv,
                     np.inf if np.any(np.isnan(mean_))
                     else np.sqrt(np.mean((median - mean_) ** 2)))
 
+    if exact:
+        loss[..., 0] = exact_loss.settle(loss[..., 0])
     return local_reject, loss
 
 
@@ -960,7 +959,7 @@ class AutoReject:
         about a fifth of the epochs in the test set, computed exactly. If
         ``thresh_method='exact'`` too, the result does not depend on
         ``random_state`` nor on the order of the epochs (see
-        :ref:`exact_cv`). It needs ``numba``.
+        :ref:`exact_cv`).
     picks : str | list | slice | None
         Channels to include. Slices and lists of integers will be
         interpreted as channel indices. In lists, channel *type* strings
@@ -983,6 +982,12 @@ class AutoReject:
     verbose : bool
         The verbosity of progress messages.
         If False, suppress all output messages.
+    backend : 'auto' | 'numpy' | 'numba' | 'gpu'
+        What computes the exact cross-validation: NumPy, ``numba`` on the CPU,
+        or the GPU, with Metal on macOS and CUDA elsewhere. They select the
+        same parameters. If 'auto' (default), ``numba`` is used if it is
+        installed, and NumPy otherwise. Unused unless ``cv`` or
+        ``thresh_method`` is 'exact'.
 
     Attributes
     ----------
@@ -1007,7 +1012,7 @@ class AutoReject:
     def __init__(self, n_interpolate=None, consensus=None,
                  thresh_func=None, cv=10, picks=None,
                  thresh_method='bayesian_optimization',
-                 n_jobs=1, random_state=None, verbose=True):
+                 n_jobs=1, random_state=None, verbose=True, backend='auto'):
         """Initialize the AutoReject class."""
         self.n_interpolate = n_interpolate
         self.consensus = consensus
@@ -1017,6 +1022,7 @@ class AutoReject:
         self.picks = picks
         self.n_jobs = n_jobs
         self.random_state = random_state
+        self.backend = backend
 
         if self.consensus is None:
             self.consensus = np.linspace(0, 1.0, 11)
@@ -1028,7 +1034,8 @@ class AutoReject:
                       consensus=self.consensus,
                       cv=self.cv, verbose=self.verbose, picks=self.picks,
                       thresh_method=self.thresh_method,
-                      random_state=self.random_state, n_jobs=self.n_jobs)
+                      random_state=self.random_state, n_jobs=self.n_jobs,
+                      backend=self.backend)
         return '%s(%s)' % (class_name, _pprint(params,
                                                offset=len(class_name),),)
 
@@ -1053,6 +1060,7 @@ class AutoReject:
 
     def __setstate__(self, state):
         """Set the state of autoreject."""
+        self.backend = 'auto'  # missing if saved with an earlier version
         for param in state.keys():
             if param == 'local_reject_':
                 local_reject_ = dict()
@@ -1100,7 +1108,8 @@ class AutoReject:
             if self.cv_ != 'exact':
                 raise ValueError("If a string, cv must be 'exact', got %r"
                                  % (self.cv_,))
-            _import_exact()  # fail now rather than after the thresholds
+            # fail now rather than after the thresholds
+            _exact.get_backend(self.backend)
 
         # XXX : maybe use an mne function in pick.py ?
         picks_by_type = _get_picks_by_type(info=epochs.info, picks=self.picks_)
@@ -1110,7 +1119,7 @@ class AutoReject:
         thresh_func = partial(_compute_thresholds, n_jobs=self.n_jobs,
                               method=self.thresh_method,
                               random_state=self.random_state,
-                              dots=self.dots)
+                              dots=self.dots, backend=self.backend)
 
         if self.n_interpolate is None:
             if len(self.picks_) < 4:
@@ -1133,12 +1142,13 @@ class AutoReject:
                 _run_local_reject_cv(epochs, thresh_func, this_picks,
                                      self.n_interpolate, self.cv_,
                                      self.consensus, self.dots,
-                                     self.verbose, n_jobs=self.n_jobs)
+                                     self.verbose, n_jobs=self.n_jobs,
+                                     backend=self.backend)
             self.threshes_.update(this_local_reject.threshes_)
 
             mean_loss = this_loss.mean(axis=-1)
             if isinstance(self.cv_, str):  # 'exact'
-                best = _import_exact()._first_minimum(mean_loss, ch_type)
+                best = _exact.first_minimum(mean_loss, ch_type)
             else:
                 best = mean_loss.argmin()
             best_idx, best_jdx = np.unravel_index(best, mean_loss.shape)

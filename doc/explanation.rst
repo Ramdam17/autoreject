@@ -99,11 +99,8 @@ What to be aware of:
 
 - It removes the variability due to the splits, not the one due to the data: with
   an epoch more or less, the selected parameters can still change.
-- Long recordings are slow. A part of the computation time grows with the fourth
-  power of the number of epochs, and another one with its square times the number
-  of channels and of time points. For 480 epochs of 64 channels and 500 time
-  points, the thresholds took 25 seconds with 4 threads on an Apple M4 Max, and
-  the process used 1.7 GB of memory. Use ``n_jobs`` to set the number of threads.
+- Long recordings take longer than with the default. Use ``n_jobs`` to set the
+  number of threads, or a GPU.
 - With 10 to 30 epochs of which 30% or more are bad, it left slightly more bad
   segments undetected in simulations than an average over 10,000 random splits.
 - Like the default, it kept about 70% of the epochs whose artifacts are shared by
@@ -111,7 +108,24 @@ What to be aware of:
   slightly less accurate than with an average over 10,000 random splits.
 - It was evaluated on EEG data only, not on MEG or on several channel types.
 
-It needs ``numba``. The compiled code is cached next to the package or in the home
+The ``backend`` parameter sets what computes the scores. They all use the same
+formula, and are meant to select the same parameters:
+
+- ``'numpy'`` needs no other package.
+- ``'numba'`` is compiled and uses ``n_jobs`` threads. From 100 epochs on, it rules
+  out most of the candidate thresholds with bounds of their scores, and computes
+  the exact scores of the remaining ones only.
+- ``'gpu'`` uses Metal on a Mac, and CUDA elsewhere. Metal only has single
+  precision: the scores that are too close to the best one for it are computed
+  again in double precision. If the memory is short, the channels are processed
+  in several blocks.
+- ``'auto'``, the default, uses ``numba`` if it is installed, and NumPy otherwise.
+
+The packages are installed with ``pip install autoreject[exact]`` for ``numba``, and
+with ``pip install autoreject[gpu]`` for a GPU. For an NVIDIA GPU, also install the
+``cupy`` package that matches the version of CUDA, for example ``cupy-cuda12x``.
+
+The code compiled by ``numba`` is cached next to the package or in the home
 directory. If neither is writable, it is compiled again in each process, unless
 ``NUMBA_CACHE_DIR`` is set to a writable directory.
 

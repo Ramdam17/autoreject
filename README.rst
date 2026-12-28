@@ -69,7 +69,8 @@ All required dependencies are installed automatically when you install ``autorej
 Optional dependencies are:
 
 * ``openneuro-py`` (>= 2021.10.1, for fetching data from `OpenNeuro.org <https://openneuro.org>`_)
-* ``numba`` (>=0.60, for the exact cross-validation)
+* ``numba`` (>=0.60, for a faster exact cross-validation)
+* ``psutil``, and ``pyobjc-framework-Metal`` on macOS or ``cupy`` elsewhere (with ``numba``, for the exact cross-validation on a GPU)
 
 Quickstart
 ==========

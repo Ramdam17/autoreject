@@ -617,3 +617,28 @@ def test_ecog(ch_type):
     epochs.set_montage(None)
     rejects = compute_thresholds(epochs, augment=False, random_state=42)
     assert set(rejects.keys()) == set(raw.ch_names)
+
+
+def test_repair_leaves_projections_inactive():
+    """Test that a repair changes nothing but the bad channels."""
+    from autoreject.autoreject import _interpolate_bad_epochs
+
+    rng = np.random.RandomState(0)
+    info = mne.create_info(
+        [f'EEG{idx}' for idx in range(12)], 100., 'eeg')
+    pos = rng.randn(12, 3)
+    pos *= 0.09 / np.linalg.norm(pos, axis=1, keepdims=True)
+    info.set_montage(mne.channels.make_dig_montage(
+        dict(zip(info['ch_names'], pos)), coord_frame='head'))
+    epochs = mne.EpochsArray(rng.randn(3, 12, 50) * 1e-5, info, proj=False)
+    epochs.set_eeg_reference(projection=True)
+    assert not epochs.info['projs'][0]['active']
+
+    repaired = epochs.copy()
+    _interpolate_bad_epochs(
+        repaired, [['EEG2'], ['EEG2', 'EEG5'], []], picks=np.arange(12),
+        verbose=False)
+    changed = (repaired._data != epochs._data).any(axis=-1)
+    assert [list(np.where(this_changed)[0]) for this_changed in changed] == [
+        [2], [2, 5], []]
+    assert not repaired.info['projs'][0]['active']
