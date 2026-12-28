@@ -33,24 +33,12 @@ import numpy as np
 
 from ._common import median_rank_law
 from ._numba import _njit
+from ._pruning_constants import (BINOMIAL, CONVERGED, MARGIN, MAX_REL_VAR,
+                                 MIN_MEAN, NEGLIGIBLE, ORDER)
 
-ORDER = 16  # of the series of 1 / K
-# The series is used if the mean of K is at least MIN_MEAN, or if its standard
-# deviation is at most 5% of its mean. The relative error is then below 1e-12.
-MIN_MEAN = 60.
-MAX_REL_VAR = 0.0025
 # The sums for fewer kept epochs than this are tabulated, and shared by all the
 # channels and time points.
 N_TABULATED = 36
-# Relative margin of the bounds, above their rounding errors
-MARGIN = 1e-9
-# Probability of a train set without any kept epoch that can be neglected
-NEGLIGIBLE = 1e-16
-
-BINOMIAL = np.zeros((ORDER + 2, ORDER + 2))
-BINOMIAL[:, 0] = 1.
-for _row in range(1, ORDER + 2):
-    BINOMIAL[_row, 1:] = BINOMIAL[_row - 1, 1:] + BINOMIAL[_row - 1, :-1]
 
 
 @_njit()
@@ -237,14 +225,18 @@ def _shares_by_sum(below, above, p, u, h, lf):  # pragma: no cover
 def _shares_by_series(mean_p, mean_k, moments_p, moments_u,
                       binomial):  # pragma: no cover
     """Get the same as _shares_by_sum, if K is close enough to its mean."""
-    share_p, scale = 0., 1. / mean_k
+    share_p, scale, small = 0., 1. / mean_k, 0
     for j in range(ORDER + 1):
         term = 0.
         for i in range(j + 1):
             term += (binomial[j, i] * moments_u[j - i] *
                      (mean_p * moments_p[i] - moments_p[i + 1]))
-        share_p += term * scale
+        term *= scale
+        share_p += term
         scale /= mean_k
+        small = small + 1 if abs(term) <= CONVERGED * abs(share_p) else 0
+        if small == 2:
+            break
     return 1., share_p, 1. - share_p
 
 
@@ -334,6 +326,17 @@ def _losses(xg, rank, n_ch, channels, sizes, h, ranks, w, inverse, moments,
     return out
 
 
+def candidate_losses(xg, rank, n_ch, channels, sizes, h, ranks, w, inverse,
+                     moments, lf):
+    """Get the exact loss of some candidates, given as (channel, size)."""
+    if len(sizes) and sizes.min() < N_TABULATED:
+        table = _tabulate_shares(xg.shape[1], h, ranks, lf)
+    else:
+        table = np.zeros((1, 1, 1, 3))
+    return _losses(xg, rank, n_ch, channels, sizes, h, ranks, w, inverse,
+                   moments, table, BINOMIAL, lf).mean(axis=1)
+
+
 def pruned_loss(xg, last, m, lf):
     """Get the exact loss of the candidates that can be the best ones.
 
@@ -365,12 +368,10 @@ def pruned_loss(xg, last, m, lf):
     possible = lower <= upper.min(axis=1, keepdims=True) * (1. + MARGIN)
     # equal candidates keep the same epochs, and are computed once
     channels, positions = np.nonzero(possible & (last == np.arange(n)))
-    sizes = positions + 1
     pops = np.arange(ranks[0], n - ranks[0])
     moments = _centered_moments(pops, n, h, lf)
-    table = _tabulate_shares(n, h, ranks, lf)
     loss = np.full((n_ch, n), np.inf)
-    loss[channels, positions] = _losses(
-        xg, rank, n_ch, channels, sizes, h, ranks, w, inverse, moments, table,
-        BINOMIAL, lf).mean(axis=1)
+    loss[channels, positions] = candidate_losses(
+        xg, rank, n_ch, channels, positions + 1, h, ranks, w, inverse, moments,
+        lf)
     return np.take_along_axis(loss, last, axis=1)

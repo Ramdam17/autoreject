@@ -4,14 +4,19 @@ The computation is in double precision, like on the host.
 """
 # License: BSD-3-Clause
 
+import sys
+
 import cupy as cp
 import numpy as np
 
-from . import _gpu
+from . import _gpu, _gpu_pruning
+from ._common import check_data
+from ._gpu import RANK_BLOCK
 
 _MAX_GROUP = 512  # time points swept by one block of threads, at most
 _SUM_SLOTS = 64  # epochs whose sums wait in shared memory before being added
 _cache = dict()
+dtype = np.float64
 
 _HEADER = r"""
 typedef unsigned int uint;
@@ -210,10 +215,14 @@ def _get_kernel(name):
     if not _cache:
         options = ('-std=c++17', '-DREAL=double',
                    '-DN_RANKS=%d' % ThreshSums.ranks_per_thread,
-                   '-DRANK_BLOCK=%d' % _gpu.RANK_BLOCK,
+                   '-DRANK_BLOCK=%d' % RANK_BLOCK,
                    '-DSUM_SLOTS=%d' % _SUM_SLOTS)
+        header = _HEADER + ''.join(
+            '#define %s %s\n' % item
+            for item in _gpu_pruning.macros(dtype).items())
         _cache['module'] = cp.RawModule(
-            code=_HEADER + _THRESH_KERNELS + _gpu.CONSENSUS_KERNELS,
+            code=(header + _THRESH_KERNELS + _gpu.CONSENSUS_KERNELS +
+                  _gpu_pruning.KERNELS),
             options=options)
     return _cache['module'].get_function(name)
 
@@ -235,6 +244,54 @@ def _release():
     cp.get_default_memory_pool().free_all_blocks()
 
 
+# What _gpu_pruning needs
+memory, release = _memory, _release
+
+
+def shared(shape):
+    """Get a host array to fill, twice: the GPU has its own memory."""
+    array = np.empty(shape, dtype)
+    return array, array
+
+
+def filled(x):
+    """Copy to the GPU what the host has filled."""
+    return cp.asarray(x)
+
+
+def empty(shape, kind):
+    """Get an array of the GPU."""
+    return cp.empty(shape, kind)
+
+
+def send(values, kind=dtype):
+    """Copy an array to the GPU."""
+    return cp.asarray(np.asarray(values, dtype=kind, order='C'))
+
+
+def size(x):
+    """Get the number of values of an array of the GPU."""
+    return x.size
+
+
+def sum_times(x, shape):
+    """Get the sums over the last axis, on the host."""
+    return cp.asnumpy(x.reshape(shape).sum(axis=-1))
+
+
+def run(name, n_threads, *args):
+    """Run a kernel on arrays, packed parameters, and numbers."""
+    args = [_unpack(arg) if isinstance(arg, bytes) else
+            arg[()] if isinstance(arg, np.ndarray) and not arg.ndim else arg
+            for arg in args]
+    _run(name, n_threads, *args)
+
+
+def _unpack(params):
+    """Get packed parameters as a value that CuPy can pass to a kernel."""
+    return np.frombuffer(params, [('values', np.uint32, 8)])[0]
+
+
 class ThreshSums(_gpu.BaseThreshSums):
     """Sums of expected squares of all thresholds, see _gpu.BaseThreshSums."""
 
@@ -250,7 +307,7 @@ class ThreshSums(_gpu.BaseThreshSums):
             cp.asarray, (self.x, self.law, self.lim, self.pop_of))
         self.rank = cp.empty(self.shape, cp.uint16)
         self.by_value = cp.empty(self.shape, self.dtype)
-        _run('rank_epochs', n_ch * -(-n // _gpu.RANK_BLOCK) * n_t,
+        _run('rank_epochs', n_ch * -(-n // RANK_BLOCK) * n_t,
              self.x, self.rank, self.by_value, n, n_ch, n_t)
 
     def sums(self, ranks, weights, table_sizes, upper_sizes):
@@ -283,6 +340,9 @@ class ThreshSums(_gpu.BaseThreshSums):
 
 def thresh_loss(X, m=None, n_jobs=1):
     """Get the exact loss of the thresholds, see the numba version."""
+    X, m = check_data(X, m)
+    if len(X) >= _gpu.MIN_PRUNED:
+        return _gpu.pruned_thresh_loss(X, m, n_jobs, sys.modules[__name__])
     return _gpu.thresh_loss(X, m, n_jobs, ThreshSums)
 
 
@@ -302,15 +362,14 @@ class ConsensusLoss(_gpu.GpuConsensusLoss):
         return cp.asarray(out)
 
     def _params(self, n_coord, idx=None):
-        params = super()._params(n_coord, idx)
-        return np.frombuffer(params, [('values', np.uint32, 8)])[0]
+        return _unpack(super()._params(n_coord, idx))
 
     def _sort(self, channels):
         x = self._send(self.X, channels)
         n_coord = x[0].size
         order = cp.empty((self.n, n_coord), cp.uint16)
         by_value = cp.empty((self.n, n_coord))
-        _run('order_epochs', n_coord * -(-self.n // _gpu.RANK_BLOCK),
+        _run('order_epochs', n_coord * -(-self.n // RANK_BLOCK),
              x, order, by_value, self._params(n_coord))
         return order, by_value
 

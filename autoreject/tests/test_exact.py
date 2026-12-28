@@ -376,9 +376,12 @@ def test_exact_same_choice(n, n_ch, n_t, scale, offset, backend):
 
 
 @pytest.mark.parametrize('kind', ('plain', 'offset', 'constant', 'series'))
-def test_exact_pruning(kind, monkeypatch):
+def test_exact_pruning(kind, backend, monkeypatch):
     """Test that the thresholds that are ruled out are not the best ones."""
-    numba_module = get_backend('numba')
+    module, holder, name = get_backend(backend), None, '_MIN_PRUNED'
+    if backend == 'gpu':
+        from autoreject._exact import _gpu as holder
+        name = 'MIN_PRUNED'
     rng = np.random.default_rng(0)
     X = rng.normal(size=(240, 3, 12)) * rng.uniform(0.5, 2., (240, 3, 1))
     X[:30] *= 50.
@@ -391,13 +394,15 @@ def test_exact_pruning(kind, monkeypatch):
         X[:, 0, 1] = np.r_[np.linspace(-0.01, 0.01, 36),
                            -np.linspace(1., 1.1, 163),
                            np.linspace(1.2, 1.3, 163)]
-    got_threshes, got = numba_module.thresh_loss(X)
-    monkeypatch.setattr(numba_module, '_MIN_PRUNED', np.inf)
-    threshes, loss = numba_module.thresh_loss(X)
+    monkeypatch.setattr(holder or module, name, 2)
+    got_threshes, got = module.thresh_loss(X)
+    reference = get_backend('numpy')
+    monkeypatch.setattr(reference, '_MIN_PRUNED', np.inf)
+    threshes, loss = reference.thresh_loss(X)
     assert_array_equal(got_threshes, threshes)
     done = np.isfinite(got)
     assert done.any(axis=1).all() and not done.all()
-    assert_allclose(got[done], loss[done], rtol=1e-9)
+    assert_allclose(got[done], loss[done], rtol=max(1e-9, RTOL[backend]))
     assert ([first_minimum(this_loss) for this_loss in got] ==
             [first_minimum(this_loss) for this_loss in loss])
 

@@ -112,14 +112,15 @@ The ``backend`` parameter sets what computes the scores. They all use the same
 formula, and are meant to select the same parameters:
 
 - ``'numpy'`` needs no other package.
-- ``'numba'`` is compiled and uses ``n_jobs`` threads. From 100 epochs on, it rules
-  out most of the candidate thresholds with bounds of their scores, and computes
-  the exact scores of the remaining ones only.
+- ``'numba'`` is compiled and uses ``n_jobs`` threads.
 - ``'gpu'`` uses Metal on a Mac, and CUDA elsewhere. Metal only has single
   precision: the scores that are too close to the best one for it are computed
   again in double precision. If the memory is short, the channels are processed
   in several blocks.
 - ``'auto'``, the default, uses ``numba`` if it is installed, and NumPy otherwise.
+
+With many epochs, most of the candidate thresholds are first ruled out with bounds
+of their scores, and the exact scores are computed for the remaining ones only.
 
 The packages are installed with ``pip install autoreject[exact]`` for ``numba``, and
 with ``pip install autoreject[gpu]`` for a GPU. For an NVIDIA GPU, also install the

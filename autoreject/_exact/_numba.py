@@ -198,7 +198,7 @@ def thresh_loss(X, m=None, n_jobs=1):
     xg = np.take_along_axis(X, order[:, :, None], axis=0)
     xg = np.ascontiguousarray(xg.transpose(1, 2, 0).reshape(n_ch * n_t, n))
     if n >= _MIN_PRUNED:
-        from ._pruning import pruned_loss
+        from ._numba_pruning import pruned_loss
         with numba_threads(n_jobs):
             return threshes, pruned_loss(xg, last, m, lf)
     by_value = np.argsort(xg, axis=1, kind='stable')

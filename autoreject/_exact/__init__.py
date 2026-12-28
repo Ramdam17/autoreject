@@ -38,11 +38,13 @@ The computation has four versions, with the same two entry points: the function
 other parameters. They select the same parameters:
 
 - ``_numpy`` needs nothing else than NumPy.
-- ``_numba`` is compiled and uses several threads. With many epochs, it rules out
-  most thresholds before computing their loss, see ``_pruning``.
+- ``_numba`` is compiled and uses several threads.
 - ``_metal`` runs on the GPU of a Mac, in single precision. What is too close
   to the minimum for that precision is computed again in double precision.
 - ``_cuda`` runs on an NVIDIA GPU, in double precision.
+
+With many epochs, all of them rule out most thresholds before computing their
+loss, see ``_numba_pruning``.
 """
 # License: BSD-3-Clause
 

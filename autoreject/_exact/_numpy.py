@@ -10,10 +10,14 @@ import numpy as np
 
 from ._common import (LOG_NEGLIGIBLE, BaseConsensusLoss, check_data,
                       log_factorials, median_rank_law, sort_epochs, used_mass)
+from ._numpy_pruning import pruned_loss
 
 # Number of values (epochs times time points) processed at once, for the working
 # arrays to stay in the cache of the processor. The result does not depend on it.
 _BLOCK = 2 ** 16
+# From this number of epochs on, including the interpolated copies, ruling out
+# most thresholds before computing their loss is faster than computing them all.
+_MIN_PRUNED = 800
 
 
 def check_device():
@@ -38,7 +42,8 @@ def _drawn(pop, h, lf):
     rest = np.maximum(pop - h - d, 0)
     log_p = lf[g] - lf[a] - lf[d] + lf[pop - g] - lf[h - a] - lf[rest]
     log_p -= lf[pop] - lf[h] - lf[pop - h]
-    return np.where(possible & (log_p > LOG_NEGLIGIBLE), np.exp(log_p), 0.), a
+    log_p[~possible | (log_p <= LOG_NEGLIGIBLE)] = -np.inf
+    return np.exp(log_p), a
 
 
 def _constants(n, h, r, w, lf):
@@ -111,6 +116,8 @@ def thresh_loss(X, m=None, n_jobs=1):
     lf = log_factorials(n)
     ranks, w = median_rank_law(n, m, lf)
     order, threshes, last = sort_epochs(X)
+    if n >= _MIN_PRUNED:
+        return threshes, pruned_loss(X, order, last, m, lf)
     blocks = list()
     for ch in range(n_ch):
         for times in _slices(n, n_t):

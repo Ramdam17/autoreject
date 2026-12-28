@@ -6,16 +6,20 @@ computed again on the host, see _gpu.SETTLE_RTOL.
 # License: BSD-3-Clause
 
 import struct
+import sys
 
 import Metal
 import numpy as np
 import objc
 
-from . import _gpu
+from . import _gpu, _gpu_pruning
+from ._common import check_data
+from ._gpu import RANK_BLOCK
 
 _CHUNK_MB = 1024  # for the constants of the thresholds
 _SIMD_WIDTH = 32  # threads per SIMD group on Apple GPUs
 _cache = dict()
+dtype = np.float32
 
 _HEADER = r"""
 #include <metal_stdlib>
@@ -241,9 +245,11 @@ def _get_gpu():
         else:  # before macOS 15
             options.setFastMathEnabled_(False)
         source = (
-            _HEADER + '#define RANK_BLOCK %d\n' % _gpu.RANK_BLOCK +
+            _HEADER + '#define RANK_BLOCK %d\n' % RANK_BLOCK +
             '#define N_RANKS %du\n' % ThreshSums.ranks_per_thread +
-            _THRESH_KERNELS + _gpu.CONSENSUS_KERNELS)
+            ''.join('#define %s %s\n' % item
+                    for item in _gpu_pruning.macros(dtype).items()) +
+            _THRESH_KERNELS + _gpu.CONSENSUS_KERNELS + _gpu_pruning.KERNELS)
         library, error = device.newLibraryWithSource_options_error_(
             source, options, None)
         if library is None:
@@ -333,6 +339,52 @@ def _run(jobs):
     _check_command(command)
 
 
+# What _gpu_pruning needs. An array of the GPU is a buffer and its host view.
+memory, release = _memory, _release
+
+
+def shared(shape):
+    """Get an array of the GPU, and the host array to fill it with."""
+    buffer, array = _new(shape, dtype)
+    return (buffer, array), array
+
+
+def filled(x):
+    """Get the array of the GPU once the host has filled it."""
+    return x
+
+
+def empty(shape, kind):
+    """Get an array of the GPU."""
+    return _new(shape, kind)
+
+
+def send(values, kind=dtype):
+    """Copy an array to the GPU."""
+    values = np.asarray(values)
+    buffer, array = _new(values.shape, kind)
+    array[...] = values
+    return buffer, array
+
+
+def size(x):
+    """Get the number of values of an array of the GPU."""
+    return x[1].size
+
+
+def sum_times(x, shape):
+    """Get the sums over the last axis, on the host and in double precision."""
+    return x[1].reshape(shape).sum(axis=-1, dtype=np.float64)
+
+
+def run(name, n_threads, *args):
+    """Run a kernel on arrays, packed parameters, and numbers."""
+    args = [arg if isinstance(arg, bytes) else
+            arg.tobytes() if isinstance(arg, np.ndarray) else arg[0]
+            for arg in args]
+    _run([(name, args, (n_threads, 1, 1), (32, 1, 1), 0)])
+
+
 class ThreshSums(_gpu.BaseThreshSums):
     """Sums of expected squares of all thresholds, see _gpu.BaseThreshSums."""
 
@@ -374,7 +426,7 @@ class ThreshSums(_gpu.BaseThreshSums):
         self.by_value = _new(self.shape, np.float32)[0]
         _run([('rank_epochs',
                [self.buffers[0], self.rank, self.by_value, self._params(0)],
-               (n_t, -(-n // _gpu.RANK_BLOCK), n_ch), (32, 8, 1), 0)])
+               (n_t, -(-n // RANK_BLOCK), n_ch), (32, 8, 1), 0)])
 
     def sums(self, ranks, weights, table_sizes, upper_sizes):
         n_ch, n, n_t = self.shape
@@ -412,6 +464,9 @@ class ThreshSums(_gpu.BaseThreshSums):
 
 def thresh_loss(X, m=None, n_jobs=1):
     """Get the exact loss of the thresholds, see the numba version."""
+    X, m = check_data(X, m)
+    if len(X) >= _gpu.MIN_PRUNED:
+        return _gpu.pruned_thresh_loss(X, m, n_jobs, sys.modules[__name__])
     return _gpu.thresh_loss(X, m, n_jobs, ThreshSums)
 
 
@@ -443,7 +498,7 @@ class ConsensusLoss(_gpu.GpuConsensusLoss):
         n_coord = self._send(self.X, channels)
         order = _new((self.n, n_coord), np.uint16)[0]
         by_value = _new((self.n, n_coord), np.float32)[0]
-        n_threads = n_coord * -(-self.n // _gpu.RANK_BLOCK)
+        n_threads = n_coord * -(-self.n // RANK_BLOCK)
         _run([('order_epochs',
                [self.b_z, order, by_value, self._params(n_coord)],
                (n_threads, 1, 1), (256, 1, 1), 0)])

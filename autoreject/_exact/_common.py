@@ -57,6 +57,18 @@ def log_factorials(n):
     return np.array([lgamma(i + 1) for i in range(n + 1)])
 
 
+def log_probability(pop, kept, h, a, lf):
+    """Get log P(a kept epochs among h drawn from pop), for integer arrays."""
+    pop, kept, a = np.broadcast_arrays(pop, kept, a)
+    possible = (a >= 0) & (a <= kept) & (a <= h) & (h - a <= pop - kept)
+    pop, kept, a = pop[possible], kept[possible], a[possible]
+    out = np.full(possible.shape, -np.inf)
+    out[possible] = (lf[kept] - lf[a] - lf[kept - a] + lf[pop - kept] -
+                     lf[h - a] - lf[pop - kept - h + a] -
+                     lf[pop] + lf[h] + lf[pop - h])
+    return out
+
+
 def median_rank_law(n, m, lf):
     """Get the ranks the test median can take, and their probabilities."""
     h = m // 2

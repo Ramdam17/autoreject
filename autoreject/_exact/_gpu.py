@@ -28,7 +28,7 @@ import struct
 import numba as nb
 import numpy as np
 
-from . import _numba
+from . import _gpu_pruning, _numba
 from ._common import (BaseConsensusLoss, check_data, log_factorials,
                       median_rank_law, sort_epochs, used_mass)
 from ._numba import _njit, hypergeometric, numba_threads
@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__)
 # computed again in double precision. The choice is the one of double precision
 # if the relative error is below half of it.
 SETTLE_RTOL = 1e-5
+# As _numba._MIN_PRUNED, for a GPU: it is faster at computing all the thresholds
+MIN_PRUNED = 1000
 RANK_BLOCK = 16  # epochs ranked by one thread of the GPU
 _MEMORY_SHARE = 0.8  # of the free memory: the estimates leave out small arrays
 
@@ -118,6 +120,16 @@ def _scale_sorted(X, order, start, center, scale, out):  # pragma: no cover
 
 
 @_njit(parallel=True)
+def _scale_by_thresh(X, order, start, center, scale, out):  # pragma: no cover
+    """Set out[epoch, channel, time], with the epochs in the given order."""
+    for g in nb.prange(X.shape[0]):
+        for i in range(out.shape[1]):
+            c = start + i
+            for t in range(X.shape[2]):
+                out[g, i, t] = (X[order[g, c], c, t] - center[c, t]) / scale[c]
+
+
+@_njit(parallel=True)
 def _scale(X, start, center, scale, out):  # pragma: no cover
     """Set out[epoch, channel, time]."""
     for e in nb.prange(X.shape[0]):
@@ -186,6 +198,91 @@ class BaseThreshSums:
         raise NotImplementedError
 
 
+def _by_blocks(func, n_ch, block, release):
+    """Call func(start, stop) on blocks of channels, get all the rows.
+
+    The blocks are halved if the device runs out of memory.
+    """
+    rows, start = list(), 0
+    while start < n_ch:
+        stop, failure = min(start + block, n_ch), None
+        try:
+            rows.append(func(start, stop))
+        except Exception as error:
+            if not is_out_of_memory(error) or stop - start == 1:
+                raise
+            failure = str(error)
+        if failure is None:
+            start = stop
+            continue
+        # out of the handler: the exception kept the arrays alive
+        block = (stop - start) // 2
+        logger.warning('Out of memory, trying again with %d channels: %s',
+                       block, failure)
+        release()
+    return np.concatenate(rows)
+
+
+def pruned_thresh_loss(X, m, n_jobs, device):
+    """Get the exact loss of the thresholds that can be the best ones.
+
+    Parameters
+    ----------
+    X : array, shape (n_epochs, n_channels, n_times)
+        The data, including the interpolated copies of the epochs, if any.
+    m : int
+        The (odd) number of test epochs.
+    n_jobs : int
+        The number of threads of the host.
+    device : module
+        What runs the kernels.
+
+    Returns
+    -------
+    threshes, loss : array, shape (n_channels, n_epochs)
+        See the numba version.
+    """
+    n, n_ch, n_t = X.shape
+    order, threshes, last = sort_epochs(X)
+    itemsize = np.dtype(device.dtype).itemsize
+    data = n * n_t * itemsize
+    device.release()
+    block = fit_in_memory(
+        n_ch,
+        # the data, sorted in two ways, the covariances or the losses, the two
+        # bounds, and the order
+        per_item=5 * data + 2 * n * n_t,
+        fixed=_gpu_pruning.fixed_memory(n, itemsize), available=device.memory())
+    block = fit_in_memory(block, data, 0, host_memory())
+    with numba_threads(n_jobs):
+        pruned = _gpu_pruning.PrunedLoss(n, m, log_factorials(n), device)
+        center, scale = _center_and_scale(X)
+
+        def compute(start, stop):
+            x, fill = device.shared((n, stop - start, n_t))
+            _scale_by_thresh(X, order, start, center, scale, fill)
+            return pruned(device.filled(x), last[start:stop])
+
+        loss = _by_blocks(compute, n_ch, block, device.release)
+        loss *= scale[:, np.newaxis] ** 2
+        # what the series does not cover, then what is close to the minimum
+        channels, positions = np.nonzero(np.isnan(loss))
+        if len(channels):
+            loss[channels, positions] = pruned.exact(
+                X, order, channels, positions + 1)
+        if itemsize < 8:
+            again = np.zeros(loss.shape, dtype=bool)
+            again[channels, positions] = True
+            close = (loss <= loss.min(axis=1, keepdims=True) *
+                     (1. + SETTLE_RTOL))
+            close &= (close.sum(axis=1, keepdims=True) > 1) & ~again
+            channels, positions = np.nonzero(close)
+            if len(channels):
+                loss[channels, positions] = pruned.exact(
+                    X, order, channels, positions + 1)
+    return threshes, np.take_along_axis(loss, last, axis=1)
+
+
 def thresh_loss(X, m, n_jobs, device):
     """Get the exact loss of the thresholds, see the numba version.
 
@@ -245,23 +342,7 @@ def thresh_loss(X, m, n_jobs, device):
 
     with numba_threads(n_jobs):
         center, scale = _center_and_scale(X)
-        total, start = np.empty((n_ch, n)), 0
-        while start < n_ch:
-            stop, failure = min(start + block, n_ch), None
-            try:
-                total[start:stop] = sums(start, stop)
-            except Exception as error:
-                if not is_out_of_memory(error) or stop - start == 1:
-                    raise
-                failure = str(error)
-            if failure is None:
-                start = stop
-                continue
-            # out of the handler: the exception kept the arrays alive
-            block = (stop - start) // 2
-            logger.warning('Out of memory, trying again with %d channels: %s',
-                           block, failure)
-            device.release()
+        total = _by_blocks(sums, n_ch, block, device.release)
         if not np.isfinite(total).all():
             raise FloatingPointError('The loss of some thresholds is not finite.')
         loss = (total * (w.max() * scale ** 2 / n_t)[:, np.newaxis] /
