@@ -1,14 +1,15 @@
 """Exact cross-validated loss with NumPy only.
 
 The sums over the number of test epochs are matrix products, and the loops over
-the epochs are cumulative sums. The channels, the ranks of the median and the
-blocks of coordinates are shared between n_jobs threads, which NumPy lets run
-at the same time on arrays of this size. The result does not depend on n_jobs.
+the epochs are cumulative sums. The work is shared between n_jobs workers:
+processes for the channels below _MIN_PRUNED epochs, where the blocks are too
+small for threads to run at the same time, and threads for the rest. The result
+does not depend on n_jobs.
 """
 # License: BSD-3-Clause
 
 import numpy as np
-from joblib import delayed, effective_n_jobs
+from joblib import Parallel, delayed, effective_n_jobs
 
 from ._common import (LOG_NEGLIGIBLE, BaseConsensusLoss, check_data,
                       log_factorials, median_rank_law, sort_epochs, used_mass)
@@ -176,10 +177,11 @@ def thresh_loss(X, m=None, n_jobs=1):
     order, threshes, last = sort_epochs(X)
     if n >= _MIN_PRUNED:
         return threshes, pruned_loss(X, order, last, m, lf, n_jobs)
-    # each thread gets its share of the channels, and its own working arrays
+    # Each process gets its share of the channels. Threads bring nothing here:
+    # the blocks are small, and Python holds its lock between two of them.
     shares = np.array_split(
         np.arange(n_ch), min(effective_n_jobs(n_jobs), n_ch))
-    total = np.concatenate(threads(n_jobs)(
+    total = np.concatenate(Parallel(n_jobs=n_jobs)(
         delayed(_total_loss)(
             np.take_along_axis(X[:, chs], order[:, chs, None], axis=0),
             n, m, ranks, w, lf)
