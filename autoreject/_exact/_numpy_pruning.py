@@ -5,7 +5,7 @@ The method and the constants are the ones of _numba_pruning, which explains them
 # License: BSD-3-Clause
 
 import numpy as np
-from joblib import Parallel, delayed, effective_n_jobs
+from joblib import Parallel, delayed
 
 from ._common import log_probability, median_rank_law
 from ._pruning_constants import (BINOMIAL, CONVERGED, MARGIN, MAX_REL_VAR,
@@ -16,6 +16,11 @@ from ._pruning_constants import (BINOMIAL, CONVERGED, MARGIN, MAX_REL_VAR,
 # computed. Measured on an Apple M4 Max; it only decides which of two exact
 # computations is run.
 CANDIDATE_COST = 10000
+
+# From this number of epochs, the candidates that remain are always the ones
+# computed, and threads share them. All the candidates of a channel were
+# measured to take longer there, and threads to be as fast as processes.
+MAX_WHOLE = 800
 
 
 def threads(n_jobs):
@@ -216,6 +221,22 @@ def _candidates(x, last, h, ranks, w, law):
     return channel, np.unique(last[possible])
 
 
+def _channel_loss(x, last, h, ranks, w, law, moments, lf, cost, most):
+    """Get the loss of the candidates of one channel that can be the best.
+
+    Returns None if computing all its candidates is faster: each one that
+    remains takes the time of cost values of them, and they have most values.
+    """
+    channel, positions = _candidates(x, last, h, ranks, w, law)
+    if len(positions) * cost > most:
+        return None
+    loss = np.full(len(last), np.inf)
+    for position in positions:
+        loss[position] = _loss(
+            channel, position + 1, h, ranks, w, law[0], moments, lf)
+    return loss
+
+
 def pruned_loss(X, order, last, m, lf, n_jobs=1):
     """Get the exact loss of the candidates that can be the best ones.
 
@@ -230,7 +251,7 @@ def pruned_loss(X, order, last, m, lf, n_jobs=1):
     lf : array, shape (n_epochs + 1,)
         The logarithms of the factorials.
     n_jobs : int
-        The number of threads.
+        The number of processes, or of threads from MAX_WHOLE epochs.
 
     Returns
     -------
@@ -244,26 +265,24 @@ def pruned_loss(X, order, last, m, lf, n_jobs=1):
     n, h = len(X), m // 2
     ranks, w = median_rank_law(n, m, lf)
     law = _train_size_law(n, m, lf)
-    run = threads(n_jobs)
-    moments = np.stack(run(delayed(_centered_moments)(pop, n, h, lf)
-                           for pop in range(ranks[0], n - ranks[0])))
+    moments = np.stack(threads(n_jobs)(
+        delayed(_centered_moments)(pop, n, h, lf)
+        for pop in range(ranks[0], n - ranks[0])))
+    few = n < MAX_WHOLE
+    most = n * X.shape[2] if few else np.inf
+    # One channel at a time for each worker: a channel can have a hundred
+    # times the candidates of another one. With few epochs the workers are
+    # processes, Python holds its lock between two of the many small blocks.
+    run = Parallel(n_jobs=n_jobs, batch_size=1) if few else threads(n_jobs)
+    found = run(
+        delayed(_channel_loss)(
+            X[order[:, ch], ch], last[ch], h, ranks, w, law, moments, lf,
+            CANDIDATE_COST, most)
+        for ch in range(len(last)))
     loss, whole = np.full(last.shape, np.inf), []
-    most = n * X.shape[2]
-    # A channel can have a hundred times the candidates of another one, so the
-    # threads share the candidates. A few channels at a time, for the memory.
-    step = 2 * effective_n_jobs(n_jobs)
-    for start in range(0, len(last), step):
-        chs = range(start, min(start + step, len(last)))
-        found = run(delayed(_candidates)(
-            X[order[:, ch], ch], last[ch], h, ranks, w, law) for ch in chs)
-        whole += [ch for ch, (_, positions) in zip(chs, found)
-                  if len(positions) * CANDIDATE_COST > most]
-        jobs = [(ch, channel, position)
-                for ch, (channel, positions) in zip(chs, found)
-                for position in positions if ch not in whole]
-        values = run(delayed(_loss)(
-            channel, position + 1, h, ranks, w, law[0], moments, lf)
-            for _, channel, position in jobs)
-        for (ch, _, position), value in zip(jobs, values):
-            loss[ch, position] = value
+    for ch, this_loss in enumerate(found):
+        if this_loss is None:
+            whole.append(ch)
+        else:
+            loss[ch] = this_loss
     return loss, np.array(whole, dtype=int)

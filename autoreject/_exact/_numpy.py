@@ -2,9 +2,9 @@
 
 The sums over the number of test epochs are matrix products, and the loops over
 the epochs are cumulative sums. The work is shared between n_jobs workers:
-processes for the channels whose candidate thresholds are all computed, where
-the blocks are too small for threads to run at the same time, and threads for
-the rest. The result does not depend on n_jobs.
+processes where the blocks are too small for threads to run at the same time,
+which is the case of the thresholds below 800 epochs, and threads for the
+rest. The result does not depend on n_jobs.
 """
 # License: BSD-3-Clause
 
