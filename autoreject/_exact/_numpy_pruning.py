@@ -11,6 +11,12 @@ from ._common import log_probability, median_rank_law
 from ._pruning_constants import (BINOMIAL, CONVERGED, MARGIN, MAX_REL_VAR,
                                  MIN_MEAN, NEGLIGIBLE, ORDER)
 
+# The exact loss of one remaining candidate takes the time of this number of
+# values, epochs times time points, of a channel whose candidates are all
+# computed. Measured on an Apple M4 Max; it only decides which of two exact
+# computations is run.
+CANDIDATE_COST = 10000
+
 
 def threads(n_jobs):
     """Get what runs delayed calls in n_jobs threads, and keeps their order.
@@ -229,8 +235,11 @@ def pruned_loss(X, order, last, m, lf, n_jobs=1):
     Returns
     -------
     loss : array, shape (n_channels, n_epochs)
-        The loss of each candidate, or infinity where another candidate is
-        certain to have a lower loss.
+        The loss of each number of kept epochs, or infinity where another
+        candidate is certain to have a lower loss.
+    whole : array of int
+        The channels left out: computing all their candidates is faster than
+        computing those that remain, see _numba_pruning.
     """
     n, h = len(X), m // 2
     ranks, w = median_rank_law(n, m, lf)
@@ -238,7 +247,8 @@ def pruned_loss(X, order, last, m, lf, n_jobs=1):
     run = threads(n_jobs)
     moments = np.stack(run(delayed(_centered_moments)(pop, n, h, lf)
                            for pop in range(ranks[0], n - ranks[0])))
-    loss = np.full(last.shape, np.inf)
+    loss, whole = np.full(last.shape, np.inf), []
+    most = n * X.shape[2]
     # A channel can have a hundred times the candidates of another one, so the
     # threads share the candidates. A few channels at a time, for the memory.
     step = 2 * effective_n_jobs(n_jobs)
@@ -246,12 +256,14 @@ def pruned_loss(X, order, last, m, lf, n_jobs=1):
         chs = range(start, min(start + step, len(last)))
         found = run(delayed(_candidates)(
             X[order[:, ch], ch], last[ch], h, ranks, w, law) for ch in chs)
+        whole += [ch for ch, (_, positions) in zip(chs, found)
+                  if len(positions) * CANDIDATE_COST > most]
         jobs = [(ch, channel, position)
                 for ch, (channel, positions) in zip(chs, found)
-                for position in positions]
+                for position in positions if ch not in whole]
         values = run(delayed(_loss)(
             channel, position + 1, h, ranks, w, law[0], moments, lf)
             for _, channel, position in jobs)
         for (ch, _, position), value in zip(jobs, values):
             loss[ch, position] = value
-    return np.take_along_axis(loss, last, axis=1)
+    return loss, np.array(whole, dtype=int)

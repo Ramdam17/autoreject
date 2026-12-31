@@ -14,7 +14,8 @@ from ._common import (LOG_NEGLIGIBLE, BaseConsensusLoss, check_data,
 
 _N_CONST = 5
 # From this number of epochs on, including the interpolated copies, ruling out
-# most thresholds before computing their loss is faster than computing them all.
+# most thresholds before computing their loss can be faster than computing them
+# all: pruned_loss then decides it for each channel.
 _MIN_PRUNED = 200
 _lock = RLock()
 
@@ -206,12 +207,38 @@ def thresh_loss(X, m=None, n_jobs=1):
     # around the median value: a large offset would cost precision
     xg -= np.take_along_axis(xg, by_value[:, n // 2:n // 2 + 1], axis=1)
     with numba_threads(n_jobs):
-        part = _thresh_kernel(
-            xg, rank.astype(np.int32), n_ch, m // 2, ranks, w, lf)
-    # summed here, in a fixed order, not to depend on the number of threads
-    loss = (part.sum(axis=0) / n_t /
-            used_mass(n, m, np.arange(1, n + 1), lf))
+        loss = all_losses(xg, rank.astype(np.int32), n_ch, m, ranks, w, lf)
     return threshes, np.take_along_axis(loss, last, axis=1)
+
+
+def all_losses(xg, rank, n_ch, m, ranks, w, lf):
+    """Get the loss of all the candidates of some channels.
+
+    Parameters
+    ----------
+    xg : array, shape (n_channels * n_times, n_epochs)
+        The data around their median, the epochs sorted by peak-to-peak.
+    rank : array of int32, shape (n_channels * n_times, n_epochs)
+        The rank of each value among those of its channel and time point.
+    n_ch : int
+        The number of channels.
+    m : int
+        The (odd) number of test epochs.
+    ranks, w : array
+        See median_rank_law.
+    lf : array, shape (n_epochs + 1,)
+        The logarithms of the factorials.
+
+    Returns
+    -------
+    loss : array, shape (n_channels, n_epochs)
+        The loss of each number of kept epochs.
+    """
+    n_coord, n = xg.shape
+    part = _thresh_kernel(xg, rank, n_ch, m // 2, ranks, w, lf)
+    # summed here, in a fixed order, not to depend on the number of threads
+    return (part.sum(axis=0) / (n_coord // n_ch) /
+            used_mass(n, m, np.arange(1, n + 1), lf))
 
 
 @_njit(parallel=True)

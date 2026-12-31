@@ -2,9 +2,9 @@
 
 The sums over the number of test epochs are matrix products, and the loops over
 the epochs are cumulative sums. The work is shared between n_jobs workers:
-processes for the channels below _MIN_PRUNED epochs, where the blocks are too
-small for threads to run at the same time, and threads for the rest. The result
-does not depend on n_jobs.
+processes for the channels whose candidate thresholds are all computed, where
+the blocks are too small for threads to run at the same time, and threads for
+the rest. The result does not depend on n_jobs.
 """
 # License: BSD-3-Clause
 
@@ -19,8 +19,9 @@ from ._numpy_pruning import pruned_loss, threads
 # arrays to stay in the cache of the processor. The result does not depend on it.
 _BLOCK = 2 ** 16
 # From this number of epochs on, including the interpolated copies, ruling out
-# most thresholds before computing their loss is faster than computing them all.
-_MIN_PRUNED = 800
+# most thresholds before computing their loss can be faster than computing them
+# all: pruned_loss then says for which channels it is not.
+_MIN_PRUNED = 200
 
 
 def check_device():
@@ -176,17 +177,20 @@ def thresh_loss(X, m=None, n_jobs=1):
     ranks, w = median_rank_law(n, m, lf)
     order, threshes, last = sort_epochs(X)
     if n >= _MIN_PRUNED:
-        return threshes, pruned_loss(X, order, last, m, lf, n_jobs)
-    # Each process gets its share of the channels. Threads bring nothing here:
-    # the blocks are small, and Python holds its lock between two of them.
-    shares = np.array_split(
-        np.arange(n_ch), min(effective_n_jobs(n_jobs), n_ch))
-    total = np.concatenate(Parallel(n_jobs=n_jobs)(
-        delayed(_total_loss)(
-            np.take_along_axis(X[:, chs], order[:, chs, None], axis=0),
-            n, m, ranks, w, lf)
-        for chs in shares))
-    loss = total / n_t / used_mass(n, m, np.arange(1, n + 1), lf)
+        loss, whole = pruned_loss(X, order, last, m, lf, n_jobs)
+    else:
+        loss, whole = np.empty((n_ch, n)), np.arange(n_ch)
+    if len(whole):
+        # Each process gets its share of the channels. Threads bring nothing
+        # here: the blocks are small, and Python holds its lock between two.
+        shares = np.array_split(
+            whole, min(effective_n_jobs(n_jobs), len(whole)))
+        total = np.concatenate(Parallel(n_jobs=n_jobs)(
+            delayed(_total_loss)(
+                np.take_along_axis(X[:, chs], order[:, chs, None], axis=0),
+                n, m, ranks, w, lf)
+            for chs in shares))
+        loss[whole] = total / n_t / used_mass(n, m, np.arange(1, n + 1), lf)
     return threshes, np.take_along_axis(loss, last, axis=1)
 
 

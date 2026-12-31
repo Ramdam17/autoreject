@@ -375,6 +375,58 @@ def test_exact_same_choice(n, n_ch, n_t, scale, offset, backend):
         assert pair[0] == pair[1]
 
 
+def _never_whole(backend, monkeypatch):
+    """Make the remaining candidates cost nothing, so that none is added."""
+    if backend == 'numpy':
+        from autoreject._exact import _numpy_pruning
+        monkeypatch.setattr(_numpy_pruning, 'CANDIDATE_COST', 0)
+    elif backend == 'numba':
+        from autoreject._exact import _numba_pruning
+        monkeypatch.setattr(_numba_pruning, '_whole_channels',
+                            lambda *args: np.zeros(0, int))
+
+
+@pytest.mark.parametrize('whole', ('all', 'some', 'second'))
+@pytest.mark.parametrize('name', ('numpy', 'numba'))
+def test_exact_whole_channels(name, whole, monkeypatch):
+    """Test the channels whose thresholds are all computed, for speed."""
+    _skip_if_missing(name)
+    module = get_backend(name)
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(240, 3, 12)) * rng.uniform(0.5, 2., (240, 3, 1))
+    X[:30] *= 50.
+    X[:, 1] += rng.normal(size=(240, 12)) * rng.uniform(0., 9., (240, 1))
+    monkeypatch.setattr(module, '_MIN_PRUNED', np.inf)
+    threshes, loss = module.thresh_loss(X)
+    monkeypatch.setattr(module, '_MIN_PRUNED', 2)
+    if name == 'numpy':
+        from autoreject._exact import _numpy_pruning
+        if whole == 'all':
+            monkeypatch.setattr(_numpy_pruning, 'CANDIDATE_COST', np.inf)
+        elif whole == 'second':
+            pytest.skip('numba only')
+    else:
+        from autoreject._exact import _numba_pruning
+        if whole == 'all':
+            monkeypatch.setattr(_numba_pruning, 'TABULATED_COST', np.inf)
+        elif whole == 'second':
+            monkeypatch.setattr(_numba_pruning, '_whole_channels',
+                                lambda *args: np.array([1]))
+    got_threshes, got = module.thresh_loss(X)
+    assert_array_equal(got, module.thresh_loss(X, n_jobs=2)[1])
+    assert_array_equal(got_threshes, threshes)
+    done = np.isfinite(got)
+    if whole == 'all':
+        assert_array_equal(got, loss)
+    elif whole == 'second':
+        assert_array_equal(got[1], loss[1])
+        assert not done[0].all() and not done[2].all()
+    assert done.any(axis=1).all()
+    assert_allclose(got[done], loss[done], rtol=1e-9)
+    assert ([first_minimum(this_loss) for this_loss in got] ==
+            [first_minimum(this_loss) for this_loss in loss])
+
+
 @pytest.mark.parametrize('kind', ('plain', 'offset', 'constant', 'series'))
 def test_exact_pruning(kind, backend, monkeypatch):
     """Test that the thresholds that are ruled out are not the best ones."""
@@ -395,6 +447,7 @@ def test_exact_pruning(kind, backend, monkeypatch):
                            -np.linspace(1., 1.1, 163),
                            np.linspace(1.2, 1.3, 163)]
     monkeypatch.setattr(holder or module, name, 2)
+    _never_whole(backend, monkeypatch)
     got_threshes, got = module.thresh_loss(X)
     # the number of threads changes neither what is ruled out nor a loss
     assert_array_equal(got, module.thresh_loss(X, n_jobs=2)[1])

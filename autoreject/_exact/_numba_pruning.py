@@ -25,6 +25,11 @@ needs the expectation of ``1 / K`` and of products with it, for two independent
 hypergeometric counts. If ``K`` is concentrated around its mean, they are
 computed from a series in the centered moments of the counts, and otherwise from
 the sum over both counts.
+
+The loss of one remaining candidate takes longer than the loss of one candidate
+of a channel whose candidates are all computed, which share most of their work.
+A channel that keeps too many candidates, or costly ones, therefore has the
+loss of all its candidates computed, see ``_whole_channels``.
 """
 # License: BSD-3-Clause
 
@@ -32,9 +37,17 @@ import numba as nb
 import numpy as np
 
 from ._common import median_rank_law
-from ._numba import _njit
+from ._numba import _njit, all_losses
 from ._pruning_constants import (BINOMIAL, CONVERGED, MARGIN, MAX_REL_VAR,
                                  MIN_MEAN, NEGLIGIBLE, ORDER)
+
+# What the exact loss of one remaining candidate costs, in candidates of a
+# channel whose candidates are all computed: with its sums tabulated, from the
+# series, and from the sum over both counts, for size ** 2 / SUM_COST. Measured
+# on an Apple M4 Max; they only decide which of two exact computations is run.
+TABULATED_COST = 1.5
+SERIES_COST = 11.
+SUM_COST = 10.
 
 # The sums for fewer kept epochs than this are tabulated, and shared by all the
 # channels and time points.
@@ -337,6 +350,20 @@ def candidate_losses(xg, rank, n_ch, channels, sizes, h, ranks, w, inverse,
                    moments, table, BINOMIAL, lf).mean(axis=1)
 
 
+def _whole_channels(channels, sizes, n_ch, n, m):
+    """Get the channels whose candidates are all computed.
+
+    Some channels keep many candidates after the bounds, or candidates with
+    few kept epochs, the costly ones. The exact loss of those that remain then
+    takes longer than the loss of all the candidates of the channel, which
+    share most of their work.
+    """
+    cost = np.where(sizes * (1. - m / n) >= MIN_MEAN, SERIES_COST,
+                    sizes * sizes / SUM_COST)
+    cost[sizes < N_TABULATED] = TABULATED_COST
+    return np.nonzero(np.bincount(channels, cost, minlength=n_ch) > n)[0]
+
+
 def pruned_loss(xg, last, m, lf):
     """Get the exact loss of the candidates that can be the best ones.
 
@@ -355,7 +382,8 @@ def pruned_loss(xg, last, m, lf):
     -------
     loss : array, shape (n_channels, n_epochs)
         The loss of each candidate, or infinity where another candidate is
-        certain to have a lower loss.
+        certain to have a lower loss. A channel has the loss of all its
+        candidates when that is faster to compute.
     """
     n_ch, n = last.shape
     h = m // 2
@@ -368,10 +396,20 @@ def pruned_loss(xg, last, m, lf):
     possible = lower <= upper.min(axis=1, keepdims=True) * (1. + MARGIN)
     # equal candidates keep the same epochs, and are computed once
     channels, positions = np.nonzero(possible & (last == np.arange(n)))
+    whole = _whole_channels(channels, positions + 1, n_ch, n, m)
+    few = ~np.isin(channels, whole)
     pops = np.arange(ranks[0], n - ranks[0])
     moments = _centered_moments(pops, n, h, lf)
     loss = np.full((n_ch, n), np.inf)
-    loss[channels, positions] = candidate_losses(
-        xg, rank, n_ch, channels, positions + 1, h, ranks, w, inverse, moments,
-        lf)
+    loss[channels[few], positions[few]] = candidate_losses(
+        xg, rank, n_ch, channels[few], positions[few] + 1, h, ranks, w,
+        inverse, moments, lf)
+    if len(whole):
+        n_t = len(xg) // n_ch
+        rows = (whole[:, None] * n_t + np.arange(n_t)).ravel()
+        centered, row_rank = xg[rows], rank[rows]
+        # around the median value: a large offset would cost precision
+        centered -= centered[row_rank == n // 2][:, None]
+        loss[whole] = all_losses(
+            centered, row_rank, len(whole), m, ranks, w, lf)
     return np.take_along_axis(loss, last, axis=1)
