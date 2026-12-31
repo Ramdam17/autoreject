@@ -5,7 +5,7 @@ The method and the constants are the ones of _numba_pruning, which explains them
 # License: BSD-3-Clause
 
 import numpy as np
-from joblib import Parallel, delayed
+from joblib import Parallel, delayed, effective_n_jobs
 
 from ._common import log_probability, median_rank_law
 from ._pruning_constants import (BINOMIAL, CONVERGED, MARGIN, MAX_REL_VAR,
@@ -20,6 +20,7 @@ CANDIDATE_COST = 10000
 # From this number of epochs, the candidates that remain are always the ones
 # computed, and threads share them. All the candidates of a channel were
 # measured to take longer there, and threads to be as fast as processes.
+# With 360 epochs, six threads were measured to take as long as one.
 MAX_WHOLE = 800
 
 
@@ -268,21 +269,31 @@ def pruned_loss(X, order, last, m, lf, n_jobs=1):
     moments = np.stack(threads(n_jobs)(
         delayed(_centered_moments)(pop, n, h, lf)
         for pop in range(ranks[0], n - ranks[0])))
-    few = n < MAX_WHOLE
-    most = n * X.shape[2] if few else np.inf
-    # One channel at a time for each worker: a channel can have a hundred
-    # times the candidates of another one. With few epochs the workers are
-    # processes, Python holds its lock between two of the many small blocks.
-    run = Parallel(n_jobs=n_jobs, batch_size=1) if few else threads(n_jobs)
-    found = run(
-        delayed(_channel_loss)(
-            X[order[:, ch], ch], last[ch], h, ranks, w, law, moments, lf,
-            CANDIDATE_COST, most)
-        for ch in range(len(last)))
-    loss, whole = np.full(last.shape, np.inf), []
-    for ch, this_loss in enumerate(found):
-        if this_loss is None:
-            whole.append(ch)
-        else:
-            loss[ch] = this_loss
-    return loss, np.array(whole, dtype=int)
+    loss = np.full(last.shape, np.inf)
+    if n < MAX_WHOLE:
+        # one channel at a time for each process
+        found = Parallel(n_jobs=n_jobs, batch_size=1)(
+            delayed(_channel_loss)(
+                X[order[:, ch], ch], last[ch], h, ranks, w, law, moments, lf,
+                CANDIDATE_COST, n * X.shape[2])
+            for ch in range(len(last)))
+        whole = [ch for ch, this_loss in enumerate(found) if this_loss is None]
+        for ch in np.setdiff1d(np.arange(len(last)), whole):
+            loss[ch] = found[ch]
+        return loss, np.array(whole, dtype=int)
+    # A channel can have forty times the candidates of another one, so the
+    # threads share the candidates. A few channels at a time, for the memory.
+    run, step = threads(n_jobs), 2 * effective_n_jobs(n_jobs)
+    for start in range(0, len(last), step):
+        chs = range(start, min(start + step, len(last)))
+        found = run(delayed(_candidates)(
+            X[order[:, ch], ch], last[ch], h, ranks, w, law) for ch in chs)
+        jobs = [(ch, channel, position)
+                for ch, (channel, positions) in zip(chs, found)
+                for position in positions]
+        values = run(delayed(_loss)(
+            channel, position + 1, h, ranks, w, law[0], moments, lf)
+            for _, channel, position in jobs)
+        for (ch, _, position), value in zip(jobs, values):
+            loss[ch, position] = value
+    return loss, np.array([], dtype=int)
